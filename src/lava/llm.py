@@ -1,0 +1,228 @@
+"""The LLM gateway: a model CHAIN (see llm.models in settings.yaml),
+tried in order until one answers.
+
+Why a gateway instead of calling the API inline: the fallback chain,
+the temperature and the request shape live in ONE place, so the agent's
+planner stays a pure "prompt in, text out" consumer (and the tests fake
+the endpoint, not the agent).
+
+Protocol notes (Gemini ``generateContent``):
+
+* ``POST {url}/v1beta/models/{model}:generateContent`` with the key in
+  the ``x-goog-api-key`` header (never the query string — urls land in
+  logs); the URL template comes from config so tests can point it at a
+  local fake;
+* temperature 0.02 (config): the planner emits tool calls, and tool
+  calls must be reproducible — the near-zero temperature keeps planning
+  deterministic where it matters;
+* ``maxOutputTokens`` has a FLOOR (``_MIN_OUTPUT_TOKENS``): the 3.x/4.x
+  models THINK first and thinking counts against the same budget — a
+  small cap returns a candidate with NO parts (finishReason MAX_TOKENS,
+  zero visible text). A caller asking for 2048 output tokens still gets
+  4096 for exactly this reason;
+* a model that fails (network error, HTTP error, quota, safety block,
+  empty candidates) → the next model in the chain; a 5xx/429 gets ONE
+  retry first (transient by nature). If EVERY model fails the gateway
+  raises ``LLMUnavailable`` and the agent falls back to its
+  deterministic planner — a degraded-but-working answer beats a 500.
+
+Everything is stdlib: urllib builds and fires the request; no SDK
+dependency to pin, audit or break (the whole-app story).
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import time
+import urllib.error
+import urllib.request
+
+from lava.config import Config
+from lava.utils import get_logger
+
+log = get_logger("lava.llm")
+
+_TIMEOUT_S = 60
+_MAX_INLINE_CHARS = 20_000          # prompts are bounded; answers too
+_MIN_OUTPUT_TOKENS = 4096           # thinking shares the budget — see
+                                    # the module docstring; a smaller
+                                    # cap yields EMPTY completions
+_RETRY_HTTP = {429, 500, 502, 503, 504}   # transient; one retry each
+_RETRY_BACKOFF_S = 1.5
+
+
+class LLMUnavailable(RuntimeError):
+    """Every model in the chain tried, none answered — the caller
+    degrades gracefully."""
+
+
+class LLMGateway:
+    """One ``complete()`` -> text, the model chain in try-order (see
+    lava/config.py: Config.llm_models)."""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.last_model: str | None = None    # what actually answered
+
+    @property
+    def available(self) -> bool:
+        return bool(self.config.llm_api_key)
+
+    # ------------------------------------------------------------------ #
+
+    def chat(self, messages: list[dict], *, system: str = "",
+             max_tokens: int = 2048) -> str:
+        """A multi-turn conversation -> the next assistant message.
+
+        ``messages`` is a list of ``{"role": "user"|"assistant",
+        "text": ...}`` — the agentic loop's running conversation (the
+        user's ask, each tool observation, its own prior replies).
+        Maps onto Gemini's ``contents`` (``assistant`` -> ``model``),
+        with the same primary-then-fallback chain and the same
+        "no completion is a failure" extraction as ``complete``.
+        """
+        contents = []
+        for m in messages:
+            role = "model" if m.get("role") == "assistant" else "user"
+            text = str(m.get("text", ""))[:_MAX_INLINE_CHARS]
+            if text:
+                contents.append({"role": role,
+                                 "parts": [{"text": text}]})
+        return self._chain(contents, system, max_tokens)
+
+    def complete(self, prompt: str, *, system: str = "",
+                 max_tokens: int = 1024) -> str:
+        """Prompt -> completion text. Raises LLMUnavailable when both
+        models fail (the agent's planner catches that and degrades)."""
+        if not self.available:
+            raise LLMUnavailable("no LLM API key configured")
+        contents = [{"role": "user",
+                     "parts": [{"text": prompt[:_MAX_INLINE_CHARS]}]}]
+        return self._chain(contents, system, max_tokens)
+
+    def vision(self, prompt: str, images: list[tuple[str, bytes]], *,
+               system: str = "", max_tokens: int = 2048) -> str:
+        """One ask about IMAGES -> text, the vision counterpart of
+        ``complete``: same chain mechanics (retry, fallback, "no
+        completion is a failure"), on the VISION chain —
+        ``llm.vlm_models`` in settings.yaml (``LAVA_VLM_MODELS``
+        overrides; empty rides ``llm.models`` — see lava/config.py).
+        ``images`` are ``(mime_type, bytes)`` pairs, sent as Gemini's
+        inline parts (base64 ``inlineData``). Callers bound the bytes
+        before here: an oversized image is the caller's error to name
+        (the tool that ships a huge file to the API has a bug, and the
+        API would reject it anyway).
+        """
+        if not self.available:
+            raise LLMUnavailable("no LLM API key configured")
+        if not images:
+            raise ValueError("vision needs at least one image")
+        parts = [{"text": prompt[:_MAX_INLINE_CHARS]}]
+        for mime, data in images:
+            parts.append({"inlineData": {
+                "mimeType": mime,
+                "data": base64.b64encode(data).decode("ascii")}})
+        contents = [{"role": "user", "parts": parts}]
+        return self._chain(contents, system, max_tokens,
+                           models=self.config.llm_vlm_models)
+
+    def _chain(self, contents: list[dict], system: str,
+               max_tokens: int, models: tuple[str, ...] | None = None) -> str:
+        """The model chain around one request body: each model in turn,
+        a 5xx/429 retried once, until one answers. ``models`` overrides
+        the configured chain (the vision chain rides the same mechanics)."""
+        if not self.available:
+            raise LLMUnavailable("no LLM API key configured")
+        chain = models if models else self.config.llm_models
+        errors: list[str] = []
+        for model in chain:
+            for attempt in (1, 2):              # 2nd try: 5xx/429 only
+                try:
+                    text = self._call(model, contents, system, max_tokens)
+                except urllib.error.HTTPError as exc:
+                    if exc.code in _RETRY_HTTP and attempt == 1:
+                        log.warning("LLM %s failed (HTTP %d); retrying",
+                                    model, exc.code)
+                        time.sleep(_RETRY_BACKOFF_S)
+                        continue
+                    errors.append(f"{model}: {exc}")
+                    log.warning("LLM %s failed (%s); trying fallback",
+                                model, exc)
+                    break                       # next model
+                except (OSError, ValueError) as exc:
+                    errors.append(f"{model}: {exc}")
+                    log.warning("LLM %s failed (%s); trying fallback",
+                                model, exc)
+                    break                       # next model
+                self.last_model = model
+                return text
+        raise LLMUnavailable("; ".join(errors) or "no model answered")
+
+    def _call(self, model: str, contents: list[dict], system: str,
+              max_tokens: int) -> str:
+        url = self.config.llm_api_url.format(model=model)
+        # the floor is load-bearing: thinking tokens count against
+        # maxOutputTokens, so a tight cap returns an EMPTY completion
+        # (finishReason MAX_TOKENS, no parts) — never a cheap win
+        budget = max(int(max_tokens), _MIN_OUTPUT_TOKENS)
+        body: dict = {
+            "contents": contents,
+            "generationConfig": {
+                "temperature": self.config.llm_temperature,
+                "maxOutputTokens": budget,
+            },
+        }
+        if system:
+            body["systemInstruction"] = {"parts": [{"text": system}]}
+        req = urllib.request.Request(
+            url, data=json.dumps(body).encode("utf-8"), method="POST",
+            headers={"Content-Type": "application/json",
+                     "x-goog-api-key": self.config.llm_api_key})
+        t0 = time.monotonic()
+        with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:
+            payload = json.loads(resp.read(4 << 20) or b"{}")
+        text = self._extract(payload)
+        log.debug("LLM %s answered in %.1fs (%d chars)", model,
+                  time.monotonic() - t0, len(text))
+        return text
+
+    @staticmethod
+    def _extract(payload: dict) -> str:
+        """candidates[0].content.parts[].text joined; a blocked/empty
+        response is a FAILURE (raise), not an empty string — an empty
+        answer must trigger the fallback model, not pass silently.
+        The error names WHY (finishReason, thinking spend), so the log
+        explains the failure instead of just dating it."""
+        try:
+            candidates = payload["candidates"]
+            parts = candidates[0]["content"]["parts"]
+            text = "".join(p.get("text", "") for p in parts).strip()
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ValueError(f"no completion in response: {exc}"
+                             f"{_why(payload)}") from exc
+        if not text:
+            block = payload.get("promptFeedback", {}).get("blockReason")
+            raise ValueError(f"empty completion"
+                            + (f" (blocked: {block})" if block else "")
+                            + _why(payload))
+        return text
+
+
+def _why(payload: dict) -> str:
+    """The diagnosis suffix for a failed extraction: what the candidate
+    says it finished with, and whether thinking spent the budget."""
+    bits: list[str] = []
+    try:
+        finish = (payload.get("candidates") or [{}])[0].get("finishReason")
+        if finish:
+            bits.append(f"finishReason {finish}")
+    except (AttributeError, IndexError):
+        pass
+    usage = payload.get("usageMetadata") or {}
+    thoughts = usage.get("thoughtsTokenCount")
+    if thoughts:
+        bits.append(f"thinking used {thoughts} tokens")
+    if bits:
+        return f" ({'; '.join(bits)})"
+    return ""

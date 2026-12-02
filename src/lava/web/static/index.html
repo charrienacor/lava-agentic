@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>lava — chat with your documents</title>
+  <link rel="stylesheet" href="lava.css">
+  <!-- KaTeX (vendored locally under vendor/katex, no CDN): typesets the
+       LaTeX math in answers. Loaded up front — it is a local file;
+       rendering itself runs per message, and only when the message
+       actually carries math delimiters -->
+  <link rel="stylesheet" href="vendor/katex/katex.min.css">
+</head>
+<body>
+
+  <!-- decorative lava-flow art: fixed, full-bleed, never interactive -->
+  <svg class="lava-bg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice"
+       aria-hidden="true" focusable="false">
+    <defs>
+      <linearGradient id="lgCore" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0"    stop-color="#ffb35c"/>
+        <stop offset=".28"  stop-color="#ff7a2e"/>
+        <stop offset=".58"  stop-color="#ff4d13"/>
+        <stop offset=".82"  stop-color="#c22b0c"/>
+        <stop offset="1"    stop-color="#7a1500" stop-opacity="0"/>
+      </linearGradient>
+      <linearGradient id="lgDeep" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0"   stop-color="#c22b0c"/>
+        <stop offset=".7"  stop-color="#7a1500"/>
+        <stop offset="1"   stop-color="#3a0d04" stop-opacity="0"/>
+      </linearGradient>
+      <radialGradient id="rgGlow" cx=".5" cy=".5" r=".5">
+        <stop offset="0"   stop-color="#ff5a1f" stop-opacity=".55"/>
+        <stop offset=".6"  stop-color="#c22b0c" stop-opacity=".22"/>
+        <stop offset="1"   stop-color="#c22b0c" stop-opacity="0"/>
+      </radialGradient>
+      <filter id="bLg" x="-40%" y="-40%" width="180%" height="180%">
+        <feGaussianBlur stdDeviation="20"/></filter>
+      <filter id="bMd" x="-40%" y="-40%" width="180%" height="180%">
+        <feGaussianBlur stdDeviation="8"/></filter>
+      <filter id="bSm" x="-40%" y="-40%" width="180%" height="180%">
+        <feGaussianBlur stdDeviation="3.5"/></filter>
+    </defs>
+
+    <!-- hot halo behind the crest (kept high, clear of the greeting) -->
+    <g transform="translate(62,0)">
+      <ellipse cx="790" cy="150" rx="185" ry="92" fill="url(#rgGlow)" opacity=".4"/>
+    </g>
+
+    <!-- top-center crest: dome peak curling right, tendril sweeping left
+         (shifted right so it centers over the main column, beside the
+         sidebar, like the mockup) -->
+    <g fill="none" stroke-linecap="round" transform="translate(62,0)">
+      <path d="M655 185 C685 95 775 62 836 124 C886 178 862 228 800 243"
+            stroke="url(#lgCore)" stroke-width="26" filter="url(#bLg)"/>
+      <path d="M800 243 C868 250 915 215 926 168"
+            stroke="url(#lgCore)" stroke-width="15" filter="url(#bMd)"/>
+      <path d="M655 185 C600 210 565 255 588 305 C602 337 585 372 554 386"
+            stroke="url(#lgCore)" stroke-width="13" filter="url(#bMd)"/>
+      <path d="M554 386 C524 400 492 390 480 364"
+            stroke="url(#lgDeep)" stroke-width="8" filter="url(#bMd)"/>
+      <path d="M926 168 C940 122 976 96 1016 92"
+            stroke="url(#lgDeep)" stroke-width="6" filter="url(#bSm)" opacity=".7"/>
+    </g>
+
+    <!-- sweeping ribbon: mid-left edge down toward the bottom-left -->
+    <g fill="none" stroke-linecap="round" opacity=".42">
+      <path d="M310 430 C425 490 495 578 512 664 C525 738 580 792 658 818"
+            stroke="url(#lgCore)" stroke-width="17" filter="url(#bLg)"/>
+      <path d="M332 512 C418 570 462 640 472 714"
+            stroke="url(#lgDeep)" stroke-width="9" filter="url(#bMd)"/>
+      <path d="M658 818 C708 832 762 828 806 806"
+            stroke="url(#lgDeep)" stroke-width="8" filter="url(#bMd)" opacity=".7"/>
+    </g>
+
+    <!-- faint smoke wisps, top-right -->
+    <g fill="none" stroke-linecap="round" opacity=".32">
+      <path d="M1148 64 C1220 92 1272 162 1262 244 C1256 294 1282 334 1322 348"
+            stroke="url(#lgDeep)" stroke-width="11" filter="url(#bMd)"/>
+      <path d="M1236 44 C1306 74 1352 134 1362 204"
+            stroke="url(#lgDeep)" stroke-width="6" filter="url(#bSm)"/>
+    </g>
+
+    <!-- soft glow rising behind the composer -->
+    <ellipse cx="790" cy="908" rx="430" ry="88" fill="url(#rgGlow)" opacity=".32"/>
+  </svg>
+
+  <div class="app" id="ask">
+
+    <!-- ================= sidebar ================= -->
+    <button type="button" class="sb-toggle" id="sb-toggle" aria-label="Open menu" hidden>
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+        <path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor"
+              stroke-width="2" stroke-linecap="round"/>
+      </svg>
+    </button>
+    <div class="sb-scrim" id="sb-scrim" hidden></div>
+
+    <!-- sources toggle (narrow screens only): opens the sources drawer.
+         On wide screens the sources panel is a permanent column, so the
+         toggle stays hidden -->
+    <button type="button" class="src-toggle" id="src-toggle" aria-label="Open sources"
+            aria-expanded="false">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+        <path d="M7 3h7l5 5v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"
+              fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+        <path d="M14 3v5h5M9 13h6M9 16.5h4" fill="none" stroke="currentColor"
+              stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button>
+
+    <!-- sources restore button: shown when the sources panel is collapsed
+         on ANY screen size (the collapse is user-controlled, not just the
+         narrow-screen drawer pattern) -->
+    <button type="button" class="src-fab" id="src-fab" aria-label="Show sources"
+            aria-expanded="false" hidden>
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+        <path d="M7 3h7l5 5v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"
+              fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+        <path d="M14 3v5h5M9 13h6M9 16.5h4" fill="none" stroke="currentColor"
+              stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button>
+
+    <aside class="sidebar" id="sidebar" aria-label="Chats">
+      <div class="sb-brand">
+        <!-- the lava mark, as supplied: lava-logo-orange.svg (flat orange
+             flame on transparent padding — its #ff5a1f is exactly the
+             theme's --orange) -->
+        <a class="sb-brand-link" href="#" aria-label="lava home">
+          <img class="sb-mark" src="lava-logo-orange.svg" alt="" width="48" height="44">
+        </a>
+        <span class="sb-word">lava</span>
+        <button type="button" class="sb-collapse" id="sb-collapse"
+                aria-label="Close sidebar" title="Close sidebar">
+          <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+            <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none"
+                  stroke="currentColor" stroke-width="1.9"/>
+            <path d="M9.5 4.5v15" stroke="currentColor" stroke-width="1.9"/>
+          </svg>
+        </button>
+      </div>
+
+      <button type="button" class="btn-newchat" id="new-chat">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor"
+                stroke-width="2.4" stroke-linecap="round"/>
+        </svg>
+        <span>New Chat</span>
+      </button>
+
+      <nav class="chats" id="chat-list" aria-label="Chat history"></nav>
+
+      <div class="sb-foot">
+        <button type="button" class="sb-row" id="settings-btn">
+          <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+            <circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2"/>
+            <path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"
+                  fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <span>Settings</span>
+        </button>
+        <!-- Google Sign-In: shown when signed out AND the server has
+             Google credentials configured (unconfigured servers refuse
+             the flow with setup instructions — never a fake session) -->
+        <button type="button" class="sb-row sb-signin" id="sb-signin" hidden>
+          <svg class="g-mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+            <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+            <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/>
+            <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
+          </svg>
+          <span>Sign in with Google</span>
+        </button>
+        <button type="button" class="sb-row sb-user" id="sb-user"
+                aria-haspopup="menu" aria-expanded="false" hidden>
+          <span class="sb-avatar" id="sb-avatar" aria-hidden="true"></span>
+          <span class="sb-name" id="sb-name"></span>
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+            <path d="M9 6l6 6-6 6" fill="none" stroke="currentColor"
+                  stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- ================= main column ================= -->
+    <main class="main">
+
+      <!-- greeting (empty state) -->
+      <div class="hero-inner">
+        <h1 class="hero-title" id="hero-title">Hello!</h1>
+        <p class="hero-sub">How can I help you today?</p>
+        <div class="caps">
+          <button type="button" class="cap" data-cap="Summarize this document">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+              <path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"
+                    fill="currentColor"/>
+            </svg>
+            <span>Summarize this document</span>
+          </button>
+          <button type="button" class="cap" data-cap="Analyze this data">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+              <path d="M7 3h7l5 5v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"
+                    fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+              <path d="M14 3v5h5M9 12h6M9 15.5h4" fill="none" stroke="currentColor"
+                    stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>Analyze this data</span>
+          </button>
+          <button type="button" class="cap" data-cap="Help me plan">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+              <path d="M9 18h6M10 21h4M12 3a6 6 0 0 1 3.6 10.8c-.7.6-1.1 1.3-1.1 2.2h-5c0-.9-.4-1.6-1.1-2.2A6 6 0 0 1 12 3z"
+                    fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>Help me plan</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- chat log -->
+      <div class="log-wrap" id="log-wrap" hidden>
+        <div class="log" id="log" aria-live="polite" aria-label="conversation"></div>
+      </div>
+
+      <!-- composer -->
+      <div class="dock">
+        <form class="composer" id="composer">
+          <button type="button" class="cbtn" id="plus-btn" aria-label="Add files"
+                  title="Add files — documents, photos, ZIP archives">
+            <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+              <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor"
+                    stroke-width="2.2" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <!-- the + opens this picker directly (no dialog, no tabs):
+               documents, photos and images, ZIP archives — the same
+               whitelist the ingest pipeline can index -->
+          <input type="file" id="file-input" multiple hidden
+                 accept=".zip,.pdf,.docx,.pptx,.epub,.html,.htm,.xlsx,.xlsm,.csv,.md,.txt,.png,.jpg,.jpeg">
+          <label class="visually-hidden" for="input">Message</label>
+          <input id="input" type="text" placeholder="Type a message..."
+                 autocomplete="off" maxlength="4000">
+          <!-- the full-duplex mic button, three states (fullduplex design):
+               IDLE a bare outline mic; LISTENING the button fills orange
+               and the glyph becomes a live waveform; LAVA SPEAKING keeps
+               the waveform — still listening, a barge-in is the point -->
+          <button type="button" class="cbtn btn-mic" id="mic" aria-label="Voice input"
+                  aria-pressed="false" title="Full-duplex voice input — click to talk, click again to stop">
+            <svg class="ic-mic" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"
+                    fill="currentColor"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3M8 22h8" fill="none"
+                    stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                    stroke-linejoin="round"/>
+            </svg>
+            <!-- the live waveform: seven white bars, rounded ends, center
+                 tallest — the level-meter glyph of the active state.
+                 Proportions mirror the fullduplex design: bars ~4% of
+                 the button, gaps ~5%, tallest bar ~46% -->
+            <svg class="ic-wave" viewBox="0 0 27 24" width="27" height="24"
+                 fill="currentColor" aria-hidden="true">
+              <rect x="0.1"   y="7.75" width="1.9" height="8.5"  rx="0.95"/>
+              <rect x="4.25"  y="5.5"  width="1.9" height="13"   rx="0.95"/>
+              <rect x="8.4"   y="3.25" width="1.9" height="17.5" rx="0.95"/>
+              <rect x="12.55" y="1"    width="1.9" height="22"   rx="0.95"/>
+              <rect x="16.7"  y="3.25" width="1.9" height="17.5" rx="0.95"/>
+              <rect x="20.85" y="5.5"  width="1.9" height="13"   rx="0.95"/>
+              <rect x="25"    y="7.75" width="1.9" height="8.5"  rx="0.95"/>
+            </svg>
+          </button>
+          <button type="submit" class="btn-send" id="send" aria-label="Send">
+            <svg class="ic-send" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <path d="M4 12l16-7-4.5 16-3.6-5.6L4 12z" fill="currentColor"/>
+            </svg>
+            <svg class="ic-stop" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <rect x="7" y="7" width="10" height="10" rx="2.5" fill="currentColor"/>
+            </svg>
+          </button>
+        </form>
+      </div>
+    </main>
+
+    <!-- ================= sources panel (collapsible right column) ===== -->
+    <aside class="sources-panel" id="sources-panel" aria-label="Indexed sources">
+      <header class="sources-head">
+        <h2>sources <span class="src-count" id="src-count" hidden>0</span></h2>
+        <span class="sh-actions">
+          <button type="button" class="btn-icon-sm" id="src-collapse"
+                  aria-label="Collapse sources" title="Collapse sources">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+              <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none"
+                    stroke="currentColor" stroke-width="1.9"/>
+              <path d="M14.5 4.5v15" stroke="currentColor" stroke-width="1.9"/>
+            </svg>
+          </button>
+          <button type="button" class="btn-icon-sm" id="sources-close" aria-label="Close sources">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+              <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor"
+                    stroke-width="2.2" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </span>
+      </header>
+      <div class="sources-body" id="sources-body">
+        <p class="sources-empty" id="sources-empty">
+          no sources in this chat yet — add files with + to start
+        </p>
+      </div>
+    </aside>
+  </div>
+
+  <!-- chat item menu (rename / delete) -->
+  <div class="chat-menu" id="chat-menu" hidden>
+    <button type="button" id="cm-rename">Rename</button>
+    <button type="button" id="cm-delete" class="danger">Delete</button>
+  </div>
+
+  <!-- signed-in user menu (email + sign out) -->
+  <div class="user-menu" id="user-menu" role="menu" aria-label="Account" hidden>
+    <div class="um-head">
+      <span class="um-name" id="um-name"></span>
+      <span class="um-email" id="um-email"></span>
+    </div>
+    <button type="button" id="um-signout" role="menuitem">Sign out</button>
+  </div>
+
+  <!-- sources scrim: narrow screens only, behind the sources drawer -->
+  <div class="sources-scrim" id="sources-scrim" hidden></div>
+
+  <script src="vendor/katex/katex.min.js"></script>
+  <script src="vendor/katex/auto-render.min.js"></script>
+  <script src="lava.js"></script>
+</body>
+</html>

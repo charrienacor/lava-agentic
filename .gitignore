@@ -1,0 +1,13 @@
+data/
+models/
+.venv/
+__pycache__/
+*.pyc
+.env
+.pytest_cache/
+tools/.bench-data/
+tests/fixtures/
+
+.DS_Store
+*.egg-info/
+.ui-verify-static/

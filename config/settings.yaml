@@ -1,0 +1,74 @@
+# lava settings — the stack, as values.
+#
+# WHAT runs: edit this file, not Python. Secrets (API keys) and host
+# paths (the models/ tree, binaries) never live here — keys go in .env,
+# paths in the environment. Resolution order, highest first:
+#
+#     the real environment  >  .env lines  >  this file
+#
+# (LAVA_DOTENV points .env elsewhere or disables it with `off`.)
+#
+# The reader: PyYAML when the host has it, else lava's built-in reader
+# for the subset this file uses — nested maps (2-space indents),
+# scalars, quoted strings, block lists ("- item"), block scalars (|).
+# No flow style ({...} / [...]), no anchors, no multi-line plain
+# scalars; the loader names the line that breaks the subset.
+
+llm:
+  # The fallback CHAIN, tried in order until one answers (the Gemini
+  # 3.x/4.x models think before they write — a busy or hiccuping model
+  # must never take a whole turn down; see lava/llm.py). The whole
+  # chain overrides from the environment with LAVA_LLM_MODELS="a, b, c".
+  models:
+    - gemini-3.5-flash-lite     # fastest + cheapest: the everyday turns
+    - gemini-4-hydrogen         # stronger, agentic: takes over on failure
+    - gemini-3.8-flash          # the stable last resort (2.5-pro's heir)
+  # The VISION chain — what view_image asks about an image (same chain
+  # mechanics, models that take images inline). These three take
+  # images; trim or reorder them for a vision-limited host. The whole
+  # chain overrides from the environment with LAVA_VLM_MODELS="a, b".
+  # Empty or absent: vision rides the llm.models chain above.
+  vlm_models:
+    - gemini-3.5-flash-lite
+    - gemini-4-hydrogen
+    - gemini-3.8-flash
+  temperature: 0.02                        # near-deterministic: the agent
+                                           # plans tool calls, and plans
+                                           # must be reproducible
+  api_url: https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent
+
+search:
+  tavily_url: https://api.tavily.com/search
+  ddg_url: https://html.duckduckgo.com/html/
+  news_url: https://news.google.com/rss/search
+  time_ranges:               # Tavily's news vocabulary
+    - day
+    - week
+    - month
+
+voice:
+  # ASR is CLOUD-ONLY: nothing downloads, nothing loads locally.
+  # GROQ_API_KEY (Groq's hosted Whisper large-v3-turbo) is the first
+  # choice, GEMINI_API_KEY (the same Gemini the planner uses) the
+  # fallback — both keys live in .env, never here. asr_provider pins
+  # one ("groq" or "gemini"); "auto" picks by which key is present.
+  asr_provider: auto                  # groq | gemini | auto (by key)
+  asr_model: whisper-large-v3-turbo   # Groq's hosted Whisper Turbo
+  asr_url: https://api.groq.com/openai/v1/audio/transcriptions
+  asr_gemini_model: gemini-2.5-flash  # the Gemini fallback's model
+  asr_gemini_url: https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent
+  vad_model: silero_vad                # Silero VAD (local, ~2 MB onnx)
+  piper_voice: en_US-hfc_female        # Piper voice family
+  piper_quality: medium                # .onnx quality tier
+
+# MCP — external tool servers the agent can call (Model Context
+# Protocol, stdio transport; see lava/tools/mcp.py). Each entry is
+# name: command line; the server is spawned once at boot, its tools
+# discovered and registered into the agent's catalog as first-class
+# tools (mcp_<name>_<tool>), plus mcp_list / mcp_call for the rest.
+# LAVA_MCP_SERVERS="name=command; other=command" overrides from the
+# environment. Optional by design: no entries, no MCP tools.
+mcp:
+  servers:             # name: command line (a stdio MCP server)
+    # weather: uvx mcp-server-fetch
+    # notes-server: python tools/my_mcp_server.py

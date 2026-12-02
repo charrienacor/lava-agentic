@@ -1,0 +1,62 @@
+# lava's packaging — read the comments before adding anything here.
+#
+# The CORE is standard-library only, on purpose: the PDF reader, the
+# search index (BM25 + hashed embeddings), the web server, the
+# WebSocket, the OAuth flow, the MCP client and the agentic loop are
+# all hand-rolled (the $0/offline story, see README). `dependencies`
+# stays EMPTY; every third-party import in the codebase is optional,
+# lazy, and degrades honestly when absent (text-only console, the
+# built-in YAML-block reader).
+#
+# What `pip install lava[...]` is FOR: the optional extras below, and
+# a proper `lava` console command. A checkout needs none of it —
+# `./run.sh` (or PYTHONPATH=src) runs from source untouched, and now
+# installs `.[all]` into .venv itself on first run (LAVA_SETUP=off
+# skips that; a failed install boots the stdlib core, degraded).
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lava"
+version = "0.2.0"
+description = "A full-duplex, tool-using personal assistant with a web console — stdlib-only core, optional voice stack."
+readme = "README.md"
+authors = [{ name = "Charrie Anne Nacor" }]
+requires-python = ">=3.10"
+# deliberately empty — the core runs on a bare Python
+dependencies = []
+
+[project.optional-dependencies]
+# PyYAML: full YAML parsing for settings/prompts. Without it lava
+# falls back to the built-in block-scalar reader (| literal blocks,
+# quoted strings, comments) — enough for the shipped files.
+yaml = ["PyYAML>=6.0"]
+# The voice stack (see src/lava/voice.py): Silero VAD (onnxruntime +
+# numpy), sounddevice for the mic, and the `piper` TTS binary via the
+# official piper-tts wheel — its console script lands in .venv/bin
+# (>=1.3; the newer voices like hfc_female need it — their phoneme
+# maps break the old 1.2.0 standalone). ASR is CLOUD (Groq's Whisper
+# Turbo / Gemini — the keys in .env, stdlib urllib, NOTHING ever
+# downloads; there is deliberately no speech-model dependency here).
+# run.sh installs this extra and points PIPER_DIR / LAVA_VAD_ONNX at
+# the models/ folder; PIPER_BIN overrides. Any missing piece degrades
+# honestly at boot — duplex off, text on.
+voice = [
+    "onnxruntime>=1.17",
+    "numpy>=1.24",
+    "sounddevice>=0.4.6",
+    "piper-tts>=1.3",
+]
+all = ["PyYAML>=6.0", "onnxruntime>=1.17", "numpy>=1.24",
+       "sounddevice>=0.4.6", "piper-tts>=1.3"]
+
+[project.scripts]
+lava = "lava.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
