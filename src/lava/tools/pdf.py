@@ -8,7 +8,8 @@ the subset that covers real-world exam/class documents:
 
 * a TOLERANT object map: the raw file is scanned for ``N G obj ... endobj``
   bodies (no xref parsing — damaged linearized files still read), every
-  stream is inflated, and PDF 1.5+ object streams (ObjStm) are expanded
+  stream is inflated (FlateDecode, with ReportLab's ASCII85 wrapper
+  unwrapped first), and PDF 1.5+ object streams (ObjStm) are expanded
   so their nested objects exist too;
 * a content-stream interpreter: ``Tm``/``Td``/``Tj``/``TJ`` operators with
   text positions, so lines know their x/y — the input for table
@@ -33,6 +34,7 @@ from __future__ import annotations
 import re
 import struct
 import zlib
+from base64 import a85decode
 from pathlib import Path
 
 from lava.utils import MATH_RANGES, get_logger
@@ -195,6 +197,29 @@ def _is_ref(v) -> bool:
 # the tolerant object map                                                      #
 # --------------------------------------------------------------------------- #
 
+def _a85_decode(data: bytes) -> bytes | None:
+    """PDF's ASCII85Decode (the Adobe variant): 'z' zero groups, a '~>'
+    terminator, whitespace allowed anywhere between. Tolerant: a missing
+    '~>' (or a stray '<~' wrapper) must not kill the stream — '~' can
+    never be a data character (the alphabet ends at 'u'), so the armor
+    markers are unambiguous."""
+    try:
+        return a85decode(data, adobe=True)
+    except ValueError:
+        pass
+    stripped = data.strip(b" \t\n\r\v\f\x00")
+    if stripped.startswith(b"<~"):
+        stripped = stripped[2:]
+    if stripped.endswith(b"~>"):
+        stripped = stripped[:-2]
+    elif stripped.endswith(b"~"):
+        stripped = stripped[:-1]
+    try:
+        return a85decode(stripped)
+    except ValueError:
+        return None
+
+
 class _Objects:
     """Every indirect object we can find, by (num, gen).
 
@@ -257,9 +282,11 @@ class _Objects:
         return self._filter(data, stream_dict), end
 
     def _filter(self, data: bytes, stream_dict) -> bytes | None:
-        """Apply /Filter: FlateDecode inflates, DCTDecode passes the JPEG
-        through; anything else (LZW, JBIG2, RunLength...) is unsupported
-        and returns None — the caller records a note, never garbage."""
+        """Apply /Filter: FlateDecode inflates, ASCII85Decode unwraps the
+        Adobe armor (ReportLab's default chain is [/ASCII85Decode
+        /FlateDecode]), DCTDecode passes the JPEG through; anything else
+        (LZW, JBIG2, RunLength...) is unsupported and returns None — the
+        caller records a note, never garbage."""
         filt = stream_dict.get(b"/Filter") if isinstance(stream_dict, dict) else None
         names = [f.decode("latin-1", "replace") for f in
                  (filt if isinstance(filt, list) else ([filt] if filt else []))
@@ -270,6 +297,10 @@ class _Objects:
             for name in names:
                 if name in ("FlateDecode", "Fl"):
                     data = zlib.decompress(data)
+                elif name in ("ASCII85Decode", "A85"):
+                    data = _a85_decode(data)
+                    if data is None:
+                        return None
                 elif name in ("DCTDecode", "DCT"):
                     return data if name == names[-1] else None
                 else:

@@ -15,11 +15,21 @@ which are present but wrong (summation -> ``σ``, a large MATH variant
 scripts, primes and fraction parts in logical order at different
 baselines, so equation rows must be rebuilt from content order while
 prose and tables stay geometric.
+
+``Ascii85FilterTest`` pins the filter chain: ReportLab (a very common
+generator — the university chart PDFs in the wild) wraps its compressed
+content streams in [/ASCII85Decode /FlateDecode] armor. When the reader
+only spoke Flate/DCT, those streams were dropped and whole documents
+landed as "no extractable text (scanned images?)" placeholders.
 """
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+import zlib
+from base64 import a85encode
+from pathlib import Path
 
 from lava.tools import pdf
 
@@ -177,6 +187,74 @@ class LineAssemblyTest(unittest.TestCase):
         )
         groups = pdf._lines_from_pieces(pieces, math_blocks=False)
         self.assertEqual([p.text for g in groups for p in g], ["left", "right"])
+
+
+class Ascii85FilterTest(unittest.TestCase):
+    """The filter chain: ASCII85 armor around a zlib blob must unwrap."""
+
+    @staticmethod
+    def _reportlab_pdf(*, filter_name=b"/ASCII85Decode") -> bytes:
+        """A miniature of the real thing (UAI_Org_Chart.pdf): one page,
+        a WinAnsi Helvetica, and the content stream armored exactly the
+        way ReportLab writes it."""
+        content = (b"BT /F1 24 Tf 72 700 Td "
+                   b"(BS Applied Intelligence - Course Flow) Tj ET")
+        armored = a85encode(zlib.compress(content), adobe=True)
+        bodies = [
+            b"<< /F1 2 0 R >>",
+            b"<< /BaseFont /Helvetica /Encoding /WinAnsiEncoding"
+            b" /Subtype /Type1 /Type /Font >>",
+            b"<< /Contents 4 0 R /MediaBox [ 0 0 612 792 ] /Parent 5 0 R"
+            b" /Resources << /Font 1 0 R >> /Type /Page >>",
+            b"<< /Filter [ " + filter_name + b" /FlateDecode ] /Length "
+            + str(len(armored)).encode() + b" >>\nstream\n"
+            + armored + b"\nendstream",
+            b"<< /Count 1 /Kids [ 3 0 R ] /Type /Pages >>",
+        ]
+        out = bytearray(b"%PDF-1.4\n")
+        for i, body in enumerate(bodies, 1):
+            out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+        return bytes(out) + b"\n%%EOF\n"
+
+    def test_reportlab_chain_reads_text(self):
+        # the regression: /ASCII85Decode dropped the stream, the reader
+        # concluded "scanned images?", the Sources panel showed the
+        # warning mark. The armor comes off; the text reads.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "flowchart.pdf"
+            path.write_bytes(self._reportlab_pdf())
+            read = pdf.read_pdf(path)
+        self.assertIn("BS Applied Intelligence - Course Flow", read.text)
+        self.assertEqual(read.notes, [])
+
+    def test_unsupported_filter_still_yields_the_placeholder(self):
+        # unchanged degradation: a filter we do not speak (LZW) keeps the
+        # stream dropped — the placeholder, never garbage
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lzw.pdf"
+            path.write_bytes(self._reportlab_pdf(filter_name=b"/LZWDecode"))
+            with self.assertRaises(pdf.PDFError):
+                pdf.read_pdf(path)
+
+    def test_armor_variants_all_decode(self):
+        payload = b"attack at dawn"
+        armored = a85encode(payload, adobe=True)
+        # the Adobe wrapper CPython writes (<~ ... ~>) ...
+        self.assertEqual(pdf._a85_decode(armored), payload)
+        # the bare form ReportLab actually streams (no '<~') ...
+        self.assertEqual(pdf._a85_decode(armored[2:]), payload)
+        # a lost '~>' must not kill the stream ('~' is never data: the
+        # alphabet ends at 'u', so the marker is unambiguous) ...
+        self.assertEqual(pdf._a85_decode(armored[:-2]), payload)
+        # 'z' zero groups and writer line-wraps ride along
+        self.assertEqual(pdf._a85_decode(b"z~>"), b"\x00\x00\x00\x00")
+        self.assertEqual(pdf._a85_decode(armored[:2] + b"\n  " + armored[2:]),
+                         payload)
+
+    def test_undecodable_armor_still_returns_none(self):
+        # binary junk is not salvageable ASCII85 — the caller's note
+        # ("scanned images?") beats a crash
+        self.assertIsNone(pdf._a85_decode(b"\x80\x81\x82~>"))
 
 
 if __name__ == "__main__":
