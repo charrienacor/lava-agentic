@@ -5,10 +5,10 @@ continue or respond, driven by a scripted gateway and the REAL tool
 registry (real ``write_file``, real ``bash``, in a temp workspace):
 multi-step chains, adapting from bad steps, the JSON nudges, the
 guardrails (steps, budget, cancel, the unsafe-command denylist), the
-progress narration, citations, history in and history out, and the
-honest degradations (gateway down before anything ran → the rules;
-gateway down mid-loop → the extractive composer on the trace that
-ran).
+progress narration, citations, the host clock the recency discipline
+needs, history in and history out, and the honest degradations (gateway
+down before anything ran → the rules; gateway down mid-loop → the
+extractive composer on the trace that ran).
 """
 
 from __future__ import annotations
@@ -16,17 +16,20 @@ from __future__ import annotations
 import tempfile
 import threading
 import unittest
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
 from lava.agent import Agent
 from lava.answer.citations import keep_cited
-from lava.agentic import _param_repair_hint
+from lava.agentic import _fold_for_window, _param_repair_hint
 from lava.llm import LLMUnavailable
 from lava.tools import build_registry
-from lava.tools.registry import Param, Tool, ToolRegistry
+from lava.tools.registry import (Param, Tool, ToolContext,
+                                   ToolRegistry)
 from lava.web.events import EventBus
 from tests.fakes import FakeGateway
+from tests.test_web import _swapped_config
 
 
 def make_agent(gateway, workspace: Path, *, history=None, config=None,
@@ -83,7 +86,7 @@ class AgenticLoopTest(unittest.TestCase):
             [t["name"] for t in answer["tools"]], ["write_file", "bash"])
         self.assertTrue((self.workspace / "notes.txt").read_text().
                         startswith("hello from lava"))
-        # the narration: one thought per act, spoken aloud by duplex
+        # the narration: one thought per act, published as agent_progress
         self.assertEqual([p["text"] for p in progress(events)],
                          ["Writing the file.",
                           "Checking the file landed."])
@@ -103,6 +106,98 @@ class AgenticLoopTest(unittest.TestCase):
         # the loop's system prompt carries the tool catalog
         self.assertIn("Tool catalog:", gateway.calls[0][1])
         self.assertIn("write_file", gateway.calls[0][1])
+
+    def test_the_system_prompt_carries_the_current_clock(self):
+        """The recency discipline's missing fact, shipped per turn: the
+        model is told WHEN now is — the host machine's own clock,
+        restated on every ask (a boot-time stamp would silently age on
+        a long-running server), so "today" and "is this current?"
+        resolve against the real date, not training time."""
+        gateway = FakeGateway([
+            '{"answer": "It is today."}',
+            '{"answer": "Still today."}',
+        ])
+        agent, _ = make_agent(gateway, self.workspace)
+        agent.ask("what day is it", "c1")
+        system = gateway.calls[0][1]
+        self.assertIn("CURRENT CLOCK:", system)
+        self.assertIn(date.today().isoformat(), system)
+        # every turn restates it — the clock is per-ask, never boot time
+        agent.ask("and now?", "c2")
+        self.assertIn("CURRENT CLOCK:", gateway.calls[-1][1])
+        self.assertIn(date.today().isoformat(), gateway.calls[-1][1])
+
+    def test_the_window_folds_when_the_set_crosses_the_budget(self):
+        """The 95% boundary is mechanical, not counsel: the oldest
+        observations fold into store-backed one-liners (each full text
+        behind its result_read pointer — the same store the tools'
+        oversized results use), and EVERY gateway call the loop makes
+        carries at most the budget. The 80% line advises the model to
+        persist; this is the code that acts when advice is not enough."""
+        command = "printf 'A%.0s' {1..1900}"
+        decision = ('{"thought": "Reading big thing %d.", "tool": '
+                    '"bash", "args": {"command": "%s"}}')
+        steps = [decision % (i + 1, command) for i in range(4)]
+        steps.append('{"answer": "done — four big reads."}')
+        gateway = FakeGateway(steps)
+        agent, _ = make_agent(gateway, self.workspace)
+        ctx = ToolContext(workspace=self.workspace, budget_chars=6000)
+        answer = agent.loop.run("read four big things", ctx,
+                                threading.Event())
+        self.assertEqual(answer["type"], "answer")
+        # the invariant proper context engineering buys: no gateway
+        # call ever carries more than the budget — the code folds, the
+        # window never silently overflows
+        payloads = [sum(len(m["text"]) for m in messages)
+                    for messages, _system in gateway.calls]
+        self.assertTrue(all(p <= 6000 for p in payloads), msg=payloads)
+        texts = [m["text"] for messages, _s in gateway.calls
+                 for m in messages]
+        # the oldest observation folded, behind a REAL store pointer
+        folded = [t for t in texts
+                  if t.startswith("[folded observation")]
+        self.assertTrue(folded, msg=texts[:6])
+        rid = folded[0].split("result_read ")[1].split()[0]
+        full = ctx.results.get(rid)
+        self.assertIsNotNone(full)           # paged back whole
+        self.assertTrue(full.startswith("OBSERVATION — bash ok:"))
+        # the model is told what happened, in an observation
+        self.assertTrue(any("CONTEXT FOLDED" in t for t in texts))
+        # the newest observation rides verbatim — the A-run visible
+        self.assertTrue(any(t.startswith("OBSERVATION — bash ok:")
+                            and "AAAAA" in t for t in texts))
+
+    def test_folds_oldest_keeps_newest_and_the_store_holds_the_rest(self):
+        """The fold itself, unit-level: oldest observations fold into
+        pointer-bearing one-liners whose FULL text lands in the turn's
+        ResultStore, the newest observation stays verbatim, echoes
+        fold to act lines, and a fold that would not shrink a message
+        never happens (a fold must pay for itself)."""
+        ctx = ToolContext(workspace=Path("."))
+        ctx.budget_chars = 6000
+        echo = ('{"thought": "step one.", "tool": "bash", '
+                '"args": {"command": "ls -la of a directory"}}')
+        messages = [
+            {"role": "user", "text": "NEW REQUEST: x"},
+            {"role": "assistant", "text": echo},
+            {"role": "user", "text": "OBSERVATION — bash ok: " + "B" * 1900},
+            {"role": "assistant", "text": echo},
+            {"role": "user", "text": "OBSERVATION — bash ok: " + "C" * 1900},
+            {"role": "assistant", "text": echo},
+            {"role": "user", "text": "OBSERVATION — bash ok: " + "D" * 1900},
+        ]
+        folded = _fold_for_window(messages, ctx, incoming_len=1900)
+        # the two big old observations folded; the tiny echoes did not
+        # (a 74-char echo would not pay for its one-liner)
+        self.assertEqual(folded, 2)
+        self.assertTrue(messages[-1]["text"].endswith("D" * 100))
+        first_fold = messages[2]["text"]
+        self.assertTrue(first_fold.startswith("[folded observation"))
+        rid = first_fold.split("result_read ")[1].split()[0]
+        stored = ctx.results.get(rid)
+        self.assertTrue(stored.startswith("OBSERVATION — bash ok: BBBB"))
+        payload = sum(len(m["text"]) for m in messages)
+        self.assertLess(payload, 2600)      # two obs down to pointers
 
     def test_invalid_tool_becomes_an_observation_not_a_crash(self):
         gateway = FakeGateway([
@@ -267,15 +362,23 @@ class AgenticLoopTest(unittest.TestCase):
         answer = agent.ask("keep working", "c1")
         self.assertEqual(answer["type"], "answer")
         self.assertEqual(len(answer["tools"]), 9)
-        # exactly ONE observation carries the pressure warning, it
-        # says what to do (note_write), and none after it repeats
+        # exactly ONE observation carries the 80% warning, it says what
+        # to do (note_write), and none after it repeats. The 95% FOLD
+        # note is separate machinery and may appear later — folding is
+        # as-needed, the warning is once-per-turn
         warned = [i for i, (msgs, _sys) in enumerate(gateway.calls)
-                  if "CONTEXT" in msgs[-1]["text"]]
+                  if "FULL" in msgs[-1]["text"]]
         self.assertEqual(len(warned), 1)
         self.assertIn("note_write", gateway.calls[warned[0]][0][-1]["text"])
         for i in range(warned[0] + 1, len(gateway.calls)):
-            self.assertNotIn("CONTEXT",
+            self.assertNotIn("FULL",
                              gateway.calls[i][0][-1]["text"])
+        # and the fold machinery kept the window honest: no call ever
+        # carried more than the budget
+        payloads = [sum(len(m["text"]) for m in msgs)
+                    for msgs, _sys in gateway.calls]
+        self.assertTrue(all(p <= 24000 for p in payloads),
+                        msg=payloads)
 
     def test_no_context_warning_below_the_budget(self):
         """The warning is the budget fraction, not a mood: a small
@@ -350,8 +453,8 @@ class AgenticLoopTest(unittest.TestCase):
 
     # -- interruption --------------------------------------------------- #
 
-    def test_barge_in_cuts_the_loop_mid_tool(self):
-        """The Stop a barge-in sends must cut a running tool and the
+    def test_stop_cuts_the_loop_mid_tool(self):
+        """The Stop button's interrupt must cut a running tool and the
         thinking with it — not just skip the next tool."""
         started = threading.Event()
         release = threading.Event()
@@ -377,12 +480,67 @@ class AgenticLoopTest(unittest.TestCase):
         thread = threading.Thread(target=run)
         thread.start()
         self.assertTrue(started.wait(5))
-        agent.interrupt()                    # the barge-in's Stop
+        agent.interrupt()                    # the Stop click's interrupt
         release.set()
         thread.join(timeout=10)
         self.assertFalse(thread.is_alive())
         self.assertEqual(result["answer"]["type"], "interrupted")
         self.assertEqual(len(gateway.calls), 1)   # no second decision
+
+    def test_a_preset_cancel_ends_the_turn_before_it_plans(self):
+        """The Stop that beat the turn's start: the web server hands
+        ``ask`` the event it made when the ask was dispatched, and a
+        click that crossed the wire first leaves it already set — the
+        turn must end interrupted without one gateway call or one tool
+        (this is the chatbox Stop working before the response has
+        started generating: the click can never race past the turn)."""
+        cancel = threading.Event()
+        cancel.set()                # the click landed first
+        gateway = FakeGateway(['{"answer": "should never run"}'])
+        agent, _ = make_agent(gateway, self.workspace)
+
+        result = agent.ask("anything at all", "c1", cancel=cancel)
+
+        self.assertEqual(result["type"], "interrupted")
+        self.assertEqual(result["chat_id"], "c1")
+        self.assertEqual(gateway.calls, [])   # the model was never asked
+
+    def test_an_adopted_cancel_is_the_event_the_stop_button_sets(self):
+        """One event, both ends: a caller-handed cancel is the SAME
+        object the interrupt bridge sets — the server's dispatch-time
+        event, the turn's own cancel, and the Stop button's target are
+        one thing, so a click mid-turn cuts the turn through it."""
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow(args, ctx):
+            started.set()
+            release.wait(10)
+            return "finally done"
+
+        registry = ToolRegistry()
+        registry.register(Tool("slow", "a slow tool", [], slow))
+        gateway = FakeGateway([
+            '{"thought": "Taking my time.", "tool": "slow", "args": {}}',
+            '{"answer": "should never be reached"}',
+        ])
+        agent, _ = make_agent(gateway, self.workspace, registry=registry)
+        cancel = threading.Event()
+        result = {}
+
+        def run():
+            result["answer"] = agent.ask("do the slow thing", "c1",
+                                         cancel=cancel)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.assertTrue(started.wait(5))
+        agent.interrupt()                # the bridge: sets the ADOPTED event
+        release.set()
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(cancel.is_set())     # the caller's own object was cut
+        self.assertEqual(result["answer"]["type"], "interrupted")
 
     # -- progress + citations ------------------------------------------- #
 
@@ -573,6 +731,45 @@ class AgenticLoopTest(unittest.TestCase):
             "actually make that one a csv instead"))
         self.assertEqual(len(messages), 3)    # 2 history + the new request
 
+    def test_old_history_folds_answers_recent_ride_whole(self):
+        """The opening set is graduated, not raw: the recent turns
+        ride verbatim (a follow-up resolves from them), the older
+        answers fold to digests with the fold said — and the QUESTIONS
+        always ride whole, because a reference resolves from the ask,
+        never from the answer."""
+        from lava.history import ConversationHistory
+        history = ConversationHistory(self.workspace.parent / "hist2")
+        long_answer = "filler " * 100 + "END."
+        for i in range(3):            # three OLD pairs
+            history.add_user(f"old question {i} about topic{i}", "c1")
+            history.add_assistant(f"OLDANSWER{i} " + long_answer, "c1")
+        for i in range(2):            # two RECENT pairs
+            history.add_user(f"new question {i} about topic{i}", "c1")
+            history.add_assistant(f"RECENTANSWER{i} " + long_answer, "c1")
+        gateway = FakeGateway(['{"answer": "ok"}'])
+        agent, _ = make_agent(gateway, self.workspace, history=history)
+        agent.ask("what did we cover", "c1")
+        messages = gateway.calls[0][0]
+        old = [m for m in messages
+               if m["role"] == "assistant" and "OLDANSWER" in m["text"]]
+        recent = [m for m in messages
+                  if m["role"] == "assistant" and "RECENTANSWER" in m["text"]]
+        self.assertEqual(len(old), 3)
+        self.assertEqual(len(recent), 2)
+        for m in old:                 # folded, with the fold said
+            self.assertTrue(m["text"].endswith("…[folded for the window]"),
+                            msg=m["text"][-60:])
+            self.assertLess(len(m["text"]), 240 + 30)
+        for m in recent:              # the recent answers ride whole
+            self.assertTrue(m["text"].endswith("END."))
+            self.assertGreater(len(m["text"]), 700)
+        # every QUESTION rides whole — old and recent alike
+        for i in range(3):
+            self.assertTrue(any(m["text"] == f"old question {i} about "
+                                            f"topic{i}"
+                                for m in messages))
+        self.assertEqual(len(messages), 10 + 1)   # 5 pairs + the ask
+
     def test_turn_lands_in_history(self):
         from lava.history import ConversationHistory
         history = ConversationHistory(self.workspace.parent / "hist")
@@ -596,32 +793,40 @@ class AgenticLoopTest(unittest.TestCase):
 
     # -- serialization ---------------------------------------------------- #
 
-    def test_second_concurrent_ask_is_busy(self):
-        from lava.web.server import AskBusyError
+    def test_second_concurrent_ask_preempts_the_first(self):
+        # FULL DUPLEX: the user talking over a generating answer is the
+        # normal case — the new ask preempts the running turn (its
+        # cancel event fires at every seam, it unwinds as "interrupted")
+        # instead of refusing the user's words with "a turn is already
+        # running". The old behavior dropped spoken utterances mid-turn.
         started = threading.Event()
         release = threading.Event()
+        first: dict = {}
 
         def slow(args, ctx):
             started.set()
             release.wait(10)
-            return "done"
+            return "stale partial"
 
         registry = ToolRegistry()
         registry.register(Tool("slow", "a slow tool", [], slow))
         gateway = FakeGateway([
             '{"thought": "Holding the turn.", "tool": "slow", "args": {}}',
-            '{"answer": "done"}',
+            '{"answer": "the new answer"}',
         ])
         agent, _ = make_agent(gateway, self.workspace, registry=registry)
 
         thread = threading.Thread(
-            target=lambda: agent.ask("first", "c1"))
+            target=lambda: first.update(agent.ask("first", "c1")))
         thread.start()
         self.assertTrue(started.wait(5))
-        with self.assertRaises(AskBusyError):
-            agent.ask("second", "c1")
+        second = agent.ask("second", "c1")     # preempts, does not refuse
         release.set()
         thread.join(timeout=10)
+
+        self.assertEqual(first.get("type"), "interrupted")
+        self.assertEqual(second.get("outcome"), "ANSWERED")
+        self.assertIn("the new answer", second.get("text", ""))
 
 
 # -- keep_cited: the source-side of the citation check --------------- #
@@ -672,6 +877,106 @@ class KeepCitedTest(unittest.TestCase):
         self.assertEqual(text, "A fact.")
         self.assertEqual(cites, [])
         self.assertEqual(dropped, 0)
+
+
+class LoopWordsAreDataTest(unittest.TestCase):
+    """The loop's runtime words are prompts.yaml's, never literals in
+    the Python: the protocol nudge, the forced-final nudge, the 80%
+    context counsel and the 95% fold notice, and the bash-refusal
+    sentence — swap the file's words and the loop SAYS the file's
+    (the same proof the composer's labels get), with the mechanism
+    envelopes ("OBSERVATION — …") staying the code's."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.tmp.name) / "workspace"
+        self.workspace.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _messages_texts(self, gateway) -> list[str]:
+        return [m["text"] for msgs, _sys in gateway.calls for m in msgs]
+
+    def test_the_json_nudge_words_follow_the_file(self):
+        with _swapped_config(prompts_edits={
+                "That reply was not a single JSON object.":
+                "Fence your reply as ONE JSON object."}):
+            gateway = FakeGateway([
+                "I would rather chat freely.",
+                '{"answer": "Back on protocol."}',
+            ])
+            agent, _ = make_agent(gateway, self.workspace)
+            answer = agent.ask("be strict", "c1")
+        self.assertEqual(answer["text"], "Back on protocol.")
+        nudge = gateway.calls[1][0][-1]["text"]
+        self.assertIn("Fence your reply as ONE JSON object.", nudge)
+        self.assertNotIn("not a single JSON object", nudge)
+
+    def test_the_final_nudge_words_follow_the_file(self):
+        with _swapped_config(prompts_edits={
+                "No more tool steps are available.":
+                "The steps are spent."}):
+            config = SimpleNamespace(agent_max_steps=2,
+                                      agent_budget_s=60.0)
+            gateway = FakeGateway([
+                '{"thought": "One.", "tool": "bash", '
+                '"args": {"command": "echo one"}}',
+                '{"thought": "Two.", "tool": "bash", '
+                '"args": {"command": "echo two"}}',
+                '{"answer": "I did two things."}',
+            ])
+            agent, _ = make_agent(gateway, self.workspace, config=config)
+            agent.ask("keep working", "c1")
+        final = gateway.calls[2][0][-1]["text"]
+        self.assertIn("The steps are spent.", final)
+        self.assertNotIn("No more tool steps", final)
+
+    def test_the_pressure_and_fold_words_follow_the_file(self):
+        registry = ToolRegistry()
+        registry.register(Tool("big", "a big result", [],
+                              lambda args, ctx: "x" * 3000))
+        acts = ['{"thought": "Filling the window.", "tool": "big", '
+                '"args": {}}'] * 9
+        with _swapped_config(prompts_edits={
+                "CONTEXT {percent}% FULL": "WINDOW {percent}% NEARLY FULL",
+                "CONTEXT FOLDED": "WINDOW FOLDED"}):
+            gateway = FakeGateway(acts + ['{"answer": "Done."}'])
+            agent, _ = make_agent(gateway, self.workspace,
+                                  registry=registry)
+            answer = agent.ask("keep working", "c1")
+        self.assertEqual(answer["type"], "answer")
+        texts = self._messages_texts(gateway)
+        # the counsel carries the file's words, slot filled by the loop
+        counsel = [t for t in texts if "NEARLY FULL" in t]
+        self.assertTrue(counsel, msg="no counsel found in the turn")
+        self.assertRegex(counsel[0], r"WINDOW \d+% NEARLY FULL")
+        # no code-written counsel leaked beside the file's words: the
+        # old opening ("CONTEXT …") appears nowhere in the messages
+        self.assertNotIn("CONTEXT", "".join(texts))
+        # the fold notice follows the file too — and it fired
+        self.assertTrue(any("WINDOW FOLDED" in t for t in texts))
+        self.assertNotIn("CONTEXT FOLDED", "".join(texts))
+
+    def test_the_bash_refusal_sentence_follows_the_file(self):
+        with _swapped_config(prompts_edits={
+                "that command can break the host":
+                "that command could wreck this whole machine"}):
+            gateway = FakeGateway([
+                '{"thought": "Cleaning up.", "tool": "bash", '
+                '"args": {"command": "rm -rf /"}}',
+                '{"answer": "I refused that."}',
+            ])
+            agent, _ = make_agent(gateway, self.workspace)
+            answer = agent.ask("run rm -rf /", "c1")
+        self.assertEqual(answer["text"], "I refused that.")
+        texts = self._messages_texts(gateway)
+        # the envelope is the loop's (mechanism), the sentence the
+        # file's (tone) — both ride the observation the model adapts to
+        self.assertTrue(any(t.startswith(
+            "OBSERVATION — bash REFUSED: that command could wreck")
+            for t in texts))
+        self.assertNotIn("can break the host", "".join(texts))
 
 
 if __name__ == "__main__":

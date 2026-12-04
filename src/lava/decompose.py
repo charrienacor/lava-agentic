@@ -23,7 +23,7 @@ And then three moves on top of the slots:
   * Step 3 — anchor to the corpus's own vocabulary
     (``anchor_terms``): a question word that appears in a document's
     title or heading is the corpus's sense of it — the strongest
-    disambiguation signal a $0 appliance has. Terms are rewritten to the
+    disambiguation signal a $0 assistant has. Terms are rewritten to the
     corpus's own forms (``losses`` → ``loss`` when the heading says so);
     words absent from every title/heading are kept but trusted less
     (chunk text may still hold them).

@@ -1,7 +1,7 @@
 """Memory & context: context_status, note_write, note_read, result_read,
 result_grep.
 
-The context half of ``tools-plan.txt``:
+The context half of the toolkit:
 
 * ``context_status`` — how full the context window is + what notes
   exist. The transcript the turn loop feeds lives on ToolContext; this

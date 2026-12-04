@@ -1,6 +1,6 @@
 """The format router: any supported document -> text sections.
 
-``tools-plan.txt`` by document type: PDFs and plain text get the
+Coverage by document type: PDFs and plain text get the
 richest native treatment, docx/xlsx/pptx/epub/html go through THIS
 converter (zip + XML, stdlib), and everything else lands as a placeholder
 (the indexer's ``files_placeholder``). The API is deliberately tiny:
@@ -69,7 +69,7 @@ class Sections:
 
 
 def _cut(text: str, cap: int = MAX_FILE_CHARS) -> str:
-    """Cap runaway files (a 300 MB log must not take the appliance down):
+    """Cap runaway files (a 300 MB log must not take the server down):
     index the first slice, note the cut in the caller's metadata."""
     if len(text) <= cap:
         return text
@@ -416,7 +416,7 @@ def extract_sections(path) -> Sections:
 
         if ext in {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp",
                    ".tiff", ".tif"}:
-            # no native vision on this appliance: images index as
+            # no native vision on this host: images index as
             # placeholders (bash + OCR is the documented escape hatch)
             return Sections([], "image: not text-extractable (OCR via bash)")
 

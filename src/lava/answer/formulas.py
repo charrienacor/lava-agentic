@@ -23,6 +23,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from lava.utils import MATH_RANGES
+
 # --------------------------------------------------------------------------- #
 # Unicode math -> LaTeX                                                       #
 # --------------------------------------------------------------------------- #
@@ -80,25 +82,16 @@ _SUB_RE = re.compile(r"([₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎]+)")
 _SQRT_PAREN_RE = re.compile(r"√\s*\(([^()]*)\)")
 _SQRT_CHAR_RE = re.compile(r"√\s*([A-Za-z0-9])")
 
-# The character ranges the PDF reader already treats as math. Kept in
-# sync with lava.tools.pdf._MATH_RANGES (a duplicate, not an import:
-# the answer formatter must stay cheap and independent of the reader).
-_MATH_RANGES = (
-    (0x0370, 0x03FF),       # Greek
-    (0x1F00, 0x1FFF),       # Greek extended
-    (0x2032, 0x2037),       # primes
-    (0x2100, 0x214F),       # letterlike symbols
-    (0x2190, 0x21FF),       # arrows
-    (0x2200, 0x22FF),       # mathematical operators
-    (0x27C0, 0x27EF),       # miscellaneous mathematical symbols-A
-    (0x2980, 0x2AFF),       # miscellaneous mathematical symbols-B
-    (0x2B00, 0x2BFF),       # miscellaneous symbols and arrows
-    (0x1D400, 0x1D7FF),     # mathematical alphanumeric symbols
-)
-
+# The math character ranges are the ONE shared list, lava.utils
+# MATH_RANGES — the same list the PDF reader recognizes equations by.
+# Importing it from lava.utils keeps this formatter exactly as cheap
+# and reader-independent as it was (utils is stdlib-only, no reader
+# machinery pulled in), while the duplicate the two files once
+# carried — "kept in sync" by a comment, enforced by nobody — is gone:
+# the reader and the composer can no longer drift on what math is.
 _MATH_CHAR_RE = re.compile(
     "[" +
-    "".join(f"\\U{lo:08X}-\\U{hi:08X}" for lo, hi in _MATH_RANGES) +
+    "".join(f"\\U{lo:08X}-\\U{hi:08X}" for lo, hi in MATH_RANGES) +
     r"=+\-*/^_<>≤≥≈≠≡∑∏∫∮√∞∂∇∩∪∈∉⊆⊂⊇⊃×⋅÷±∓→←↔⇒⇐⇔↦"
     r"²³¹⁰⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎]")
 
@@ -228,10 +221,338 @@ def _promote_display_lines(text: str) -> str:
     return "\n".join(out)
 
 
+# --------------------------------------------------------------------------- #
+# bare LaTeX: delimiter-less commands the model wrote straight into prose      #
+# --------------------------------------------------------------------------- #
+
+# ``format_answer``'s dollar pass only rewrites DELIMITED math ($...$,
+# $$...$$, \(...\), \[...\]). A model also writes formulas with NO
+# delimiters at all — "the fraction \frac{a}{b} of the total" — and
+# those reached the screen as raw LaTeX (the browser's hint regex never
+# even fires: no \[, \( or $$ anywhere). This pass finds such islands
+# and wraps them in \( ... \) (or \[ ... \] when the formula is the
+# whole line, which _promote_display_lines would then keep display).
+
+# Doubled backslashes are escape confusion ("\\frac"), not LaTeX: a
+# known command (or a math delimiter) preceded by two backslashes
+# collapses to one. Whitelisted, so a doubled-backslash Windows path
+# (C:\\Users) is not mangled — and paths are usually in code anyway.
+_LATEX_COMMANDS = frozenset("""
+    frac dfrac tfrac cfrac sqrt binom sum prod int oint lim log ln exp
+    sin cos tan begin end text mathrm mathbf mathit mathbb textbf
+    boldsymbol vec hat bar overline underline overbrace underbrace
+    overset underset substack stackrel over atop left right middle
+    alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta
+    iota kappa lambda mu nu xi pi rho sigma tau upsilon phi varphi chi
+    psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi
+    Omega infty times cdot div pm mp leq geq neq approx equiv sim
+    propto in notin subset supset subseteq supseteq cup cap forall
+    exists partial nabla angle perp parallel surd ldots cdots to
+    rightarrow leftarrow Rightarrow Leftarrow Leftrightarrow mapsto
+    circ quad qquad cases matrix pmatrix bmatrix vmatrix Bmatrix Vmatrix
+    aligned alignedx displaystyle limits
+""".split())
+
+_DOUBLED_RE = re.compile(r"\\\\([A-Za-z]+|[()\[\]])")
+
+
+def _normalize_doubled(text: str) -> str:
+    """\\frac -> \\frac, \\( -> \\( — but only before a KNOWN LaTeX
+    command or a math delimiter, and only in this pass's UNPROTECTED
+    text (code, URLs and already-delimited math are opaque)."""
+    return _DOUBLED_RE.sub(
+        lambda m: "\\" + m.group(1)
+        if (m.group(1).isalpha() and m.group(1) in _LATEX_COMMANDS)
+        or not m.group(1).isalpha()
+        else m.group(0),
+        text)
+
+
+# A trigger is a command WITH a brace argument — \frac{, \sqrt{,
+# \begin{ — the structured LaTeX prose never contains. (\pi r^2 alone
+# is NOT a trigger: it only joins an island a trigger started, so a
+# stray "\pi" in prose stays prose.)
+_ARG_TRIGGER_RE = re.compile(r"\\([A-Za-z]+)\{")
+_CMD_AT_RE = re.compile(r"\\[A-Za-z]+")
+# glue OUTSIDE an environment: no | < > — they are table pipes and
+# blockquote markers in prose, and one trigger in a markdown table row
+# would otherwise mathify the whole row
+_GLUE = set("+-*/=^_()[]!0123456789")
+_GLUE_ENV = _GLUE | set("&|<>")               # inside \begin{math env}
+_MAX_ISLAND = 400
+
+# A second trigger class: no-arg SYMBOLS and FUNCTIONS (\\pi, \\times,
+# \\log, \\sum …) start an island too — "A = \\pi r^2" carries no brace
+# at all, and the island's glue expansion picks up the rest. left/right
+# are joinable-but-not-triggers (a lone \\left is a KaTeX error), and
+# begin/end only trigger for MATH environments — a LaTeX list
+# (\\begin{itemize}) would render as a red KaTeX error, worse than the
+# raw text it is.
+_NOARG_TRIGGERS = frozenset("""
+    alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta
+    iota kappa lambda mu nu xi pi rho sigma tau upsilon phi varphi chi
+    psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi
+    Omega infty times cdot div pm mp leq geq neq approx equiv sim
+    propto in notin subset supset subseteq supseteq cup cap forall
+    exists partial nabla angle perp parallel surd ldots cdots to
+    rightarrow leftarrow Rightarrow Leftarrow Leftrightarrow mapsto
+    circ log ln sin cos tan exp lim min max sup inf det gcd sum prod
+    int oint
+""".split())
+_MATH_ENVS = frozenset("""
+    cases matrix pmatrix bmatrix vmatrix Bmatrix Vmatrix aligned align
+    gather split array
+""".split())
+_NOARG_TRIGGER_RE = re.compile(r"\\([A-Za-z]+)(?![A-Za-z{])")
+
+
+def _is_trigger(cmd: str, line: str, at: int) -> bool:
+    """Which commands may START an island. A brace-argument command
+    always may (\\frac{ — structured LaTeX); a no-arg symbol may
+    (\\pi); begin/end only for math environments."""
+    if _ARG_TRIGGER_RE.match(line, at):
+        if cmd in ("begin", "end"):
+            m = re.match(r"\\(?:begin|end)\{([A-Za-z]+)\}", line[at:])
+            return bool(m and m.group(1) in _MATH_ENVS)
+        return True
+    return cmd in _NOARG_TRIGGERS
+
+
+def _balanced_right(line: str, i: int) -> int | None:
+    """Index just past the `}` matching the `{` at ``i`` (None: never
+    closes on this line — the island stops at the trigger, unwrapped)."""
+    depth = 0
+    n = len(line)
+    while i < n:
+        c = line[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def _balanced_left(line: str, i: int) -> int | None:
+    """Index of the `{` matching the `}` at ``i`` (i at the `}`)."""
+    depth = 0
+    while i >= 0:
+        c = line[i]
+        if c == "}":
+            depth += 1
+        elif c == "{":
+            depth -= 1
+            if depth == 0:
+                return i
+        i -= 1
+    return None
+
+
+def _expand_left(line: str, start: int) -> int:
+    """Island start: walk backward over math glue — operators, digits,
+    balanced groups, single-letter variables, backslash commands — and
+    stop at prose (a 2+ letter word with no backslash). A space is
+    crossed only when the token before it is still math."""
+    i = start
+    while i > 0:
+        c = line[i - 1]
+        if c in _GLUE or c == "}":
+            if c == "}":
+                j = _balanced_left(line, i - 1)
+                if j is None:
+                    break
+                i = j
+                continue
+            i -= 1
+            continue
+        if c.isspace():
+            j = i - 1
+            while j > 0 and line[j - 1].isspace():
+                j -= 1
+            if j == 0:
+                break
+            p = line[j - 1]
+            if p in _GLUE or p in ")}":
+                i = j
+                continue
+            if p.isalpha():
+                k = j
+                while k > 0 and line[k - 1].isalpha():
+                    k -= 1
+                if j - k == 1:
+                    i = k
+                    continue
+                if k > 0 and line[k - 1] == "\\":
+                    i = k - 1
+                    continue
+            break
+        if c.isalpha():
+            k = i
+            while k > 0 and line[k - 1].isalpha():
+                k -= 1
+            if k > 0 and line[k - 1] == "\\":
+                i = k - 1
+                continue
+            if i - k == 1:
+                i = k
+                continue
+            break
+        break
+    return i
+
+
+def _expand_right(line: str, pos: int) -> int:
+    """Island end: from the trigger's backslash, consume commands with
+    their balanced groups, operators, digits — and stop at prose. A
+    space is crossed only when math resumes after it; sentence
+    punctuation (. , ; :) never joins, so "... \\frac{a}{b}." keeps its
+    period outside the formula. Inside a math environment (a consumed
+    \\begin{cases}…), & and \\\\ are structure, not prose — the island
+    runs to the matching \\end."""
+    n = len(line)
+    i = pos
+    env = None                                   # \begin{X} consumed: X
+    while i < n:
+        g = _GLUE_ENV if env else _GLUE
+        c = line[i]
+        if c == "\\":
+            if env and line[i:i + 2] == "\\\\":
+                i += 2                           # a row separator
+                continue
+            m = _CMD_AT_RE.match(line, i)
+            if not m:
+                break
+            i = m.end()
+            if i < n and line[i] == "{":
+                j = _balanced_right(line, i)
+                if j is None:
+                    break
+                name = line[i + 1:j - 1]
+                if env is None and m.group(0) == "\\begin" and \
+                        name in _MATH_ENVS:
+                    env = name
+                elif env is not None and m.group(0) == f"\\end{{{env}}}":
+                    env = None
+                i = j
+            continue
+        if c == "{":
+            j = _balanced_right(line, i)
+            if j is None:
+                break
+            i = j
+            continue
+        if c in g:
+            i += 1
+            continue
+        if c.isalpha():
+            # a bare variable letter ("\\pi r^2"): ONE letter joins,
+            # a prose word does not
+            k = i
+            while k < n and line[k].isalpha():
+                k += 1
+            if k - i == 1 or (k < n and line[k] in "^_"):
+                i = k
+                continue
+            break
+        if c.isspace():
+            j = i
+            while j < n and line[j].isspace():
+                j += 1
+            nxt_ok = line[j] in g or line[j] in "{}\\" if j < n else False
+            if nxt_ok:
+                i = j
+                continue
+            if j < n and line[j].isalpha():
+                # a SINGLE-letter variable after the glue ("\\pi r^2",
+                # "\\sum … x_i") is still math; a prose word is not
+                k = j
+                while k < n and line[k].isalpha():
+                    k += 1
+                if k - j == 1 or (k < n and line[k] in "^_"):
+                    i = j
+                    continue
+            break
+        break
+    return i
+
+
+_BARE_PROTECT_RE = re.compile(
+    r"(?P<fence>```.*?```|~~~.*?~~~)"
+    r"|(?P<code>`[^`\n]*`)"
+    r"|(?P<url>(?:https?://|www\.)\S+)"
+    r"|(?P<math>\\\(.+?\\\)|\\\[.+?\\\])",
+    re.S)
+
+
+def _wrap_bare_line(line: str) -> str:
+    """One line's bare-LaTeX islands, wrapped. Islands are line-local
+    (a formula never spans lines here; display blocks are $$'s job)."""
+    out: list[str] = []
+    pos = 0
+    covered = 0                                  # end of the last island
+    for m in _CMD_AT_RE.finditer(line):
+        start = m.start()
+        if start < covered:
+            continue                             # inside a found island
+        if not _is_trigger(m.group(0)[1:], line, start):
+            continue
+        left = _expand_left(line, start)
+        right = _expand_right(line, start)
+        while right > left and line[right - 1].isspace():
+            right -= 1                           # no stray space in \(\)
+        if right - left > _MAX_ISLAND or right <= left:
+            continue
+        island = line[left:right]
+        first = _CMD_AT_RE.search(island)
+        if first is None or \
+                not _is_trigger(first.group(0)[1:], island, first.start()):
+            continue                             # expansion lost the hint
+        covered = right
+        out.append(line[pos:left])
+        display = line[:left].strip() == "" and line[right:].strip() == ""
+        if display:
+            out.append(r"\[" + island + r"\]")
+        else:
+            out.append(r"\(" + island + r"\)")
+        pos = right
+    if pos == 0:
+        return line
+    out.append(line[pos:])
+    return "".join(out)
+
+
+def _wrap_bare_latech(text: str) -> str:
+    """Find delimiter-less LaTeX islands in the answer's prose and wrap
+    them for KaTeX. Code fences, inline code, URLs and already-delimited
+    math are opaque; the trigger is an argument-taking command (\\frac{,
+    \\sqrt{, \\begin{ — the \\frac{}{} class), and the island grows
+    only over math glue, never prose."""
+    if "\\" not in text:
+        return text
+    out: list[str] = []
+    last = 0
+    for match in _BARE_PROTECT_RE.finditer(text):
+        out.append(_wrap_chunk(text[last:match.start()]))
+        out.append(match.group(0))
+        last = match.end()
+    out.append(_wrap_chunk(text[last:]))
+    return "".join(out)
+
+
+def _wrap_chunk(chunk: str) -> str:
+    if "\\" not in chunk:
+        return chunk
+    chunk = _normalize_doubled(chunk)
+    return "\n".join(_wrap_bare_line(line) for line in chunk.split("\n"))
+
+
 def _format_text(text: str) -> str:
     if not text:
         return text
     text = _MATH_RE.sub(_math_repl, text)
+    text = _wrap_bare_latech(text)
     return _promote_display_lines(text)
 
 

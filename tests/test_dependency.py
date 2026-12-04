@@ -167,7 +167,7 @@ class BatchActTest(unittest.TestCase):
         observation = gateway.calls[-1][0][-1]["text"]
         self.assertIn("batch capped at 3", observation)
 
-    def test_a_barge_in_during_a_batch_cuts_the_turn(self):
+    def test_a_stop_during_a_batch_cuts_the_turn(self):
         registry = ToolRegistry()
         started = threading.Event()
         release = threading.Event()
@@ -192,7 +192,7 @@ class BatchActTest(unittest.TestCase):
         thread = threading.Thread(target=run)
         thread.start()
         self.assertTrue(started.wait(5))
-        agent.interrupt()                       # the barge-in's Stop
+        agent.interrupt()                       # the Stop click's interrupt
         release.set()
         thread.join(timeout=10)
         self.assertFalse(thread.is_alive())

@@ -1,10 +1,15 @@
-"""Defaults shared across the package (greeting text, budgets, paths)."""
+"""Defaults shared across the package (budgets, paths, the image
+vocabulary).
+
+The split this module keeps: MECHANISM defaults — budgets, caps,
+vocabularies, paths — live here as code constants (each a named,
+commented, tested value); WORDS live in config/prompts.yaml (the
+greeting included — the one user-facing sentence this module once
+carried moved there, where every other sentence the user or the model
+reads already lives, validated non-empty at boot).
+"""
 
 from __future__ import annotations
-
-# the first thing every fresh chat hears. One line: what lava is, not a
-# marketing pitch — the empty-state hero already says "How can I help".
-GREETING = "Hi, I'm Lava. Add sources and ask; I answer from them, with citations."
 
 # the agent's context budget: how many characters of working transcript
 # (recent turns, tool digests, notes) the turn loop may carry. Generous
@@ -18,8 +23,19 @@ CONTEXT_BUDGET_CHARS = 24_000
 RESULT_INLINE_CHARS = 1_800
 
 # per-file text cap the indexer reads (a 300 MB log must not take the
-# appliance down): bigger files index their first slice only.
+# server down): bigger files index their first slice only.
 MAX_FILE_CHARS = 1_500_000
+
+# The image-file vocabulary — ONE list for every consumer: the file
+# tools' zip-extractor (tools/files.py), the agent's image-ask triage
+# (agent.py), and the filename regex that triage matches asks by
+# (derived from this list, never written beside it). A format added
+# here is recognized everywhere at once; written per-consumer, the
+# three copies this replaces could drift — an image an extractor pulls
+# but the agent's triage never notices is exactly the bug a shared
+# vocabulary cannot have.
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp",
+              ".tif", ".tiff", ".heic")
 
 # the tool sandbox: bash cwd, write_file/edit_file default root, media
 # downloads. Relative paths in file tools resolve here.

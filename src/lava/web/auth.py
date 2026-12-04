@@ -44,8 +44,8 @@ The flow (all state lives server-side):
       |<-- 302 / + lava_sid ----|  (HttpOnly, SameSite=Lax, 7d)|
       |--- GET /auth/me ------->|  (user or null)              |
 
-Sessions are in-memory (a restart signs everyone out — fine for a LAN
-appliance) and keyed by a 256-bit ``lava_sid`` cookie.
+Sessions are in-memory (a restart signs everyone out — fine for a
+personal LAN assistant) and keyed by a 256-bit ``lava_sid`` cookie.
 
 Setup (Google Cloud console -> APIs & Services -> Credentials -> OAuth
 client ID, type "Web application", authorized redirect URI

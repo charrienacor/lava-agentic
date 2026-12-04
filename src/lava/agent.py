@@ -1,11 +1,10 @@
 """The tool-using agent: one ask -> worked to completion -> answered.
 
 The web server's ``ask`` callback runs HERE (a worker thread; see
-lava/web/server.py), and so does every voice turn (the duplex session
-and the host voice loop call the same method). A turn is:
+lava/web/server.py). A turn is:
 
   1. a fresh ``ToolContext`` for the chat scope (its own cancel event —
-     the UI's Stop and a spoken barge-in must cut a long bash run, not
+     the UI's Stop must cut a long bash run, not
      just the next tool);
   2. Gate 1's conversation rows BEFORE either planner (``_pre_triage``):
      a repeat of an ask this chat already got ANSWERED replays that
@@ -23,17 +22,29 @@ and the host voice loop call the same method). A turn is:
      gateway (the $0/offline story): the same tools through the same
      registry and the same trace, planned by rules instead — triaged
      the same Gate 1 way (meta asks plan nothing; internal facts stay
-     in the corpus even when a recency marker whispers "web");
+     in the corpus even when a recency marker whispers "web"), and the
+     claim-verification fork's public arm carried through: a PUBLIC ask
+     with nothing indexed behind it searches the web outright, and a
+     corpus that comes back empty after its re-query round escalates
+     to it (the engine picked by whether the fact moves — news, dated;
+     web, undated — then the primary page AND a different-site
+     corroborator fetched concurrently, the cross-reference) — while an
+     internal miss stays the named gap it always was;
   5. every call — either path — runs through ``_call``: each publishes
      a live ``tool`` event on the bus (the UI's trace chips) and lands
      in the transcript (whose fill ``context_status`` reports); the
      loop's thoughts ride ``agent_progress`` events (the UI's live
-     status line, and the duplex session speaks them);
+     status line);
   6. the answer: the loop composes it from its observations (grounded,
      cited); the offline path builds it with the extractive composer
      (``compose_answer``) — never inventing either way, and conceding
      honestly when nothing got read (the fetch that failed is named,
-     its claim labeled unverified, never snippet-composed).
+     its claim labeled unverified, never snippet-composed). A web
+     answer carries its provenance as labels, the words for which live
+     in prompts.yaml: corroborated (the second source's own sentence,
+     quoted and cited), single-source (one page alone states it),
+     secondary (the issuing body's page was not among the results),
+     and the dated disagreements said, never averaged or hidden.
 
 Continuity is two stores: the notes scratchpad (facts, ``note_write``)
 and the conversation history (``lava.history``, the dialogue itself) —
@@ -51,21 +62,30 @@ from __future__ import annotations
 
 import re
 import threading
-from pathlib import Path
+import time
 
-from lava.about import author
+# how long a pre-empting ask waits for the running turn to unwind (the
+# turn checks its cancel event at every seam — usually well under 1s;
+# the bound only matters for a tool that ignores cancel)
+_PREEMPT_WAIT_S = 30.0
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from lava.about import author, identity_ask
 from lava.agentic import AgenticLoop
 from lava.answer.citations import keep_cited
 from lava.answer.formulas import format_answer
-from lava.config import load_prompts
+from lava.config import load_prompts, settings
 from lava.decompose import (COMPARISON, EXISTENCE, HARD_NUMBER, OPEN,
                             PROCEDURE, Question, anchor_terms, decompose,
                             requeries)
-from lava.defaults import CONTEXT_BUDGET_CHARS
+from lava.defaults import CONTEXT_BUDGET_CHARS, IMAGE_EXTS
 from lava.llm import LLMUnavailable
 from lava.tools.indexer import corpus_terms, corpus_vocabulary
 from lava.tools.registry import ToolContext, ToolRegistry, ToolResult
-from lava.utils import content_terms, get_logger, split_sentences
+from lava.tools.web import _parse_date
+from lava.utils import (age_seconds, age_words, content_terms, get_logger,
+                        split_sentences)
 from lava.web.server import AskBusyError as AskBusy
 
 log = get_logger("lava.agent")
@@ -74,7 +94,7 @@ _MAX_ANSWER_SENTENCES = 5
 _MAX_ANSWER_CHARS = 1400
 
 # the bash denylist: commands that can brick the host have no place in a
-# LAN appliance's answer pipeline. Refused loudly (UNSAFE), never run —
+# LAN assistant's answer pipeline. Refused loudly (UNSAFE), never run —
 # by the deterministic planner AND by the agentic loop (see
 # ``is_unsafe_command``; the loop turns the refusal into an observation).
 _UNSAFE_COMMANDS = re.compile(
@@ -96,7 +116,7 @@ class Agent:
     """One ask -> worked to completion -> answered.
 
     Lifecycle: constructed once at serve time; ``ask`` (the web
-    server's worker-thread callback, and the voice paths' callback too)
+    server's worker-thread callback)
     runs one turn at a time — a second concurrent ask raises
     ``AskBusyError``, which the server renders as the busy error event.
     """
@@ -141,22 +161,18 @@ class Agent:
     # ------------------------------------------------------------------ #
 
     def interrupt(self) -> None:
-        """The web server's interrupt callback: cut the running turn."""
+        """The web server's interrupt callback: cut the running turn.
+        A Stop that beat the turn's start is NOT this method's to
+        carry (``self._cancel`` does not exist yet): the server hands
+        the ask the event at dispatch, so the click sets it there and
+        the turn adopts it already set — see ``ask``."""
         cancel = self._cancel
         if cancel is not None:
             cancel.set()
 
     def hello(self) -> dict:
-        """The hello payload's toolkit extras (tools + the stack report).
-
-        The ``duplex`` key is NOT the agent's to set: it announces the
-        SERVER's streaming duplex (``"server"`` when the host runs the
-        VAD/ASR/TTS pipeline, see lava/web/server.py) — a legacy
-        ``"full"`` here would shadow it and silently push the browser
-        onto its Web Speech fallback.
-        """
+        """The hello payload's toolkit extras (tools + the stack report)."""
         hello = {
-            "tts": False,        # cli wiring flips this when Piper is wired
             "tools": self.tools,
             "tool_groups": _group_summary(self.registry),
             "planner": self.planner_kind,
@@ -169,10 +185,38 @@ class Agent:
     # a turn                                                             #
     # ------------------------------------------------------------------ #
 
-    def ask(self, question: str, chat_id: str | None = None) -> dict:
+    def ask(self, question: str, chat_id: str | None = None,
+            cancel: threading.Event | None = None) -> dict:
+        """One turn. ``cancel`` is the turn's Stop event: created here
+        when the caller has none, or ADOPTED when it does — the web
+        server hands in the event it made when the ask was dispatched,
+        so a Stop click that raced ahead of the turn's start (the
+        worker thread was still crossing the executor handoff) finds
+        the same object already waiting: set before the turn began, it
+        is set the moment the turn checks, and the turn ends before
+        planning a single call.
+
+        A turn that starts while another is running PREEMPTS it — this
+        is a full-duplex agent: the user talking over a generating
+        answer is the normal case, and the new utterance wins (the old
+        turn's cancel event is set at every seam and it unwinds,
+        rendered as "interrupted"). A refusal here would drop the
+        user's spoken words mid-conversation. The wait is bounded: a
+        turn genuinely stuck past it (a tool ignoring cancel) raises
+        AskBusy rather than hanging the new ask forever."""
         if not self._turn_lock.acquire(blocking=False):
-            raise AskBusy("a turn is already running")
-        cancel = threading.Event()
+            if self._cancel is not None:
+                self._cancel.set()       # the running turn yields NOW
+                log.warning("a new ask preempted the running turn")
+            deadline = time.monotonic() + _PREEMPT_WAIT_S
+            while not self._turn_lock.acquire(blocking=False):
+                if time.monotonic() > deadline:
+                    raise AskBusy("a turn is already running")
+                if self._cancel is not None:
+                    self._cancel.set()   # keep the pressure on at every seam
+                time.sleep(0.05)
+        if cancel is None:
+            cancel = threading.Event()
         self._cancel = cancel
         try:
             answer = self._ask_locked(question, chat_id, cancel)
@@ -200,6 +244,12 @@ class Agent:
         gateway is up (LLMUnavailable before anything ran -> the
         deterministic path answers instead); the deterministic path
         when it is not."""
+        if cancel.is_set():
+            # the Stop beat the turn's start: the click crossed the
+            # wire while this thread was still crossing the handoff,
+            # so nothing ran and nothing will — the interrupted
+            # answer IS the turn, immediate, no planning, no tools
+            return {"type": "interrupted", "chat_id": chat_id}
         ctx = ToolContext(
             workspace=self.workspace, chat_id=chat_id, corpus=self.corpus,
             notes=self.notes, offers=self.offers, processes=self.processes,
@@ -270,6 +320,34 @@ class Agent:
                     if not cancel.is_set():
                         answer = self.composer(question, ctx, trace, self,
                                                results)
+            # Step 5, the claim-verification fork's other arm: the corpus
+            # genuinely cannot answer, and Gate 1 row two never said the
+            # ask was INTERNAL — a public fact, then, and the web is
+            # where it lives. Escalate (the LLM path's own contract:
+            # "if the corpus still can't answer, escalate to a web
+            # search — and say which source the answer came from"). An
+            # INTERNAL miss stays the named gap it already is: the web
+            # is irrelevant to the user's own documents. A web that
+            # fails in turn (offline, nothing fetchable) leaves the gap
+            # answer standing — the miss stays honest, never upgraded
+            # into a guess.
+            if (answer.get("verdict") == "UNSUPPORTED"
+                    and not _internal_question(question, ctx)
+                    and not cancel.is_set()):
+                seq = self._execute(_web_plan(question), ctx, cancel,
+                                    trace, results, seq)
+                if not cancel.is_set():
+                    web_answer = self.composer(question, ctx, trace, self,
+                                               results)
+                    if (web_answer.get("outcome") == "WEB_ANSWERED"
+                            and web_answer.get("citations")):
+                        # the provenance is said, not implied: the answer
+                        # leads with where it came from (the words are
+                        # prompts.yaml's — web_escalation_lead)
+                        web_answer["text"] = (
+                            load_prompts()["web_escalation_lead"].rstrip()
+                            + " " + web_answer["text"])
+                        answer = web_answer
             # the model chain died before this turn and the rules path's
             # own miss is all it produced: the honest service error,
             # never the gap answer's "nothing covers that" (the smart
@@ -337,7 +415,7 @@ class Agent:
         ``name#seq`` bookkeeping the placeholders read stays
         deterministic; the trace re-sorts by seq after the join (workers
         append in completion order — the live events stay honest, the
-        shipped trace stays planned). A worker that raised (a barge-in
+        shipped trace stays planned). A worker that raised (a Stop
         cutting a tool) re-raises after the join, exactly as a lone
         cancelled call would."""
         specs: list[tuple[str, dict, int]] = []
@@ -372,7 +450,7 @@ class Agent:
                                     key=lambda step: step["seq"])
         for i, (name, _args, call_seq) in enumerate(specs):
             if raised[i] is not None:
-                raise raised[i]              # the barge-in, surfaced
+                raise raised[i]              # the interrupt, surfaced
             result = outcomes[i]
             results[name] = result
             results[f"{name}#{call_seq}"] = result
@@ -431,7 +509,7 @@ class Agent:
             return {"type": "answer",
                     "text": f"From earlier in this chat: {text}",
                     "outcome": "ANSWERED", "verdict": None,
-                    "citations": [], "tools": [], "via": "chat",
+                    "citations": [], "tools": [],
                     "planner": "replay"}
         if _needs_clarification(question) and \
                 not any(_is_answered_turn(t) for t in turns):
@@ -465,7 +543,7 @@ class Agent:
         return {"type": "answer",
                 "text": lead + tail,
                 "outcome": "ANSWERED", "verdict": None,
-                "citations": [], "tools": [], "via": "chat",
+                "citations": [], "tools": [],
                 "planner": "triage"}
 
     def _emitter(self, chat_id: str | None):
@@ -482,19 +560,39 @@ class Agent:
 
         ``__SEARCH_TOP__``  fetch_content -> the url of the search's
                             best result (or None: nothing worth reading)
+        ``__SEARCH_TOP_2__``  fetch_content -> the url of the best
+                            result on a DIFFERENT site than the first
+                            fetch (or None: no second source — the
+                            answer is single-source, labeled as one)
         ``__CORPUS_TOP__``  read_file -> the absolute path of the LAST
                             retrieval's strongest hit
         ``__CORPUS_TOP_1__``/``__CORPUS_TOP_2__``  read_file -> the
                             path of the FIRST/SECOND retrieval's top
                             hit — the comparison plan reads both sides
+        ``__IMAGES_TOP__``  view_image -> the FIRST image the LAST
+                            images-mode read_file pulled out (or None:
+                            the container carried none, the look is
+                            skipped — an empty extraction is the
+                            answer, not an error to run anyway)
         """
-        if args.get("url") == SEARCH_TOP:
+        if args.get("url") in (SEARCH_TOP, SEARCH_TOP_2):
             # rule 3: the primary source beats the aggregator — the
-            # issuing body's own page is fetched, not the first link
-            top = _best_search_url(results.get("search"))
-            if top is None:
-                return None              # nothing to fetch: skip the read
-            args["url"] = top
+            # issuing body's own page is fetched, not the first link;
+            # SEARCH_TOP_2 is the best result from a DIFFERENT site (the
+            # cross-reference's corroborator — absent when every result
+            # the engine returned sits on one host, and the fetch is
+            # simply skipped: a single-source answer, labeled as one)
+            candidates = _fetch_candidates(results.get("search"))
+            index = 0 if args.get("url") == SEARCH_TOP else 1
+            if len(candidates) <= index:
+                return None              # nothing (more) to fetch
+            args["url"] = candidates[index]
+            return args
+        if args.get("path") == IMAGES_TOP:
+            images = _extracted_images(results.get("read_file"))
+            if not images:
+                return None
+            args["path"] = str(images[0])
             return args
         path_key = args.get("path")
         if path_key in (CORPUS_TOP, CORPUS_TOP_1, CORPUS_TOP_2):
@@ -606,12 +704,87 @@ def _group_summary(registry: ToolRegistry) -> dict:
 # the planner (deterministic; the LLM seam swaps this out)                      #
 # --------------------------------------------------------------------------- #
 
-_QUESTION_RE_MARKERS = re.compile(
-    r"(latest|news|today|this week|this month|current price|stock price|"
-    r"released|release date|version|who won|breaking|announce|"
-    r"search the web|google|look up|what happened)", re.I)
-_NEWS_RE = re.compile(r"(latest|news|today|this week|breaking|who won|"
-                      r"what happened|announce)", re.I)
+# The web-row vocabulary is DATA, not code: the phrases that mark an
+# ask web-bound live in settings.yaml (triage.web_markers), the
+# CHANGING subset in triage.news_markers — edit the lists there, never
+# here. Compiled once per content (settings.yaml is mtime-cached, so a
+# re-read is cheap), word-bounded, case-blind.
+_MARKER_RES: dict[str, re.Pattern] = {}
+
+
+def _marker_re(kind: str) -> re.Pattern:
+    """"web" or "news" -> the triage vocabulary as one compiled
+    alternation, built from settings.yaml's triage.{kind}_markers
+    (cached by content — the file re-read finds the cache invalid).
+    The phrases mark an ask as web-bound ("web") or as a CHANGING
+    fact ("news" — price, version, who-holds-what, policy); a stable
+    fact is everything else."""
+    phrases = tuple(str(p).strip().lower() for p in
+                   settings()["triage"][f"{kind}_markers"] if str(p).strip())
+    cached = _MARKER_RES.get(kind)
+    if cached is not None and cached[0] == phrases:
+        return cached[1]
+    pattern = re.compile(
+        r"\b(?:" + "|".join(re.escape(p) for p in phrases) + r")\b", re.I) \
+        if phrases else re.compile(r"(?!)")   # empty vocabulary: nothing matches
+    _MARKER_RES[kind] = (phrases, pattern)
+    return pattern
+
+
+def _is_changing(question: str) -> bool:
+    """True when the ask carries a CHANGING-fact marker (the dated news
+    engine is the only search whose results carry a date); a stable
+    fact — how a thing works, a definition — runs the undated web
+    engine instead."""
+    return bool(_marker_re("news").search(question or ""))
+
+
+# the CHANGING verdict: the marker vocabulary's blind spot is a novel
+# phrasing ("did the committee settle it at their meeting" carries none
+# of the marker words yet asks about an event anchored to a specific
+# window). When the turn's context carries a LIVE gateway, one cheap
+# one-shot completion classifies by the PROPERTY (does the answer's
+# value depend on when it is read) instead of by vocabulary; any
+# failure keeps the markers' verdict — the LLM refines, never replaces.
+_CHANGING_CACHE: dict[str, bool] = {}
+_CHANGING_CACHE_MAX = 256
+
+
+def _changing_verdict(question: str, ctx: ToolContext | None = None) -> bool:
+    """Is this ask about a fact that MOVES? Markers first (cheap,
+    offline); when they say STABLE and the context carries a live
+    gateway, one tiny completion referees by the property. The verdict
+    is CACHED per question: the planner picks the engine with it and
+    the composer labels staleness with it — two decisions, one answer,
+    never a disagreement about whether the fact moves."""
+    q = (question or "").strip()
+    if not q:
+        return False
+    if q in _CHANGING_CACHE:
+        return _CHANGING_CACHE[q]
+    verdict = _is_changing(q)
+    if not verdict and ctx is not None:
+        verdict = _llm_changing(q, ctx)
+    if len(_CHANGING_CACHE) >= _CHANGING_CACHE_MAX:
+        _CHANGING_CACHE.clear()      # bounded: a stale entry is a re-ask
+    _CHANGING_CACHE[q] = verdict
+    return verdict
+
+
+def _llm_changing(question: str, ctx: ToolContext) -> bool:
+    """The one-shot referee. ANY failure — no gateway, no key, a dead
+    chain, a garbled reply — returns False (the markers' verdict): a
+    classification that cannot run must not change the plan."""
+    try:
+        gateway = getattr(ctx, "gateway", None)
+        if gateway is None or not getattr(gateway, "available", False):
+            return False
+        prompt = (str(load_prompts().get("triage_changing", "")).strip()
+                  + "\n\nAsk: " + question.strip())
+        out = str(gateway.complete(prompt, max_tokens=4) or "").strip()
+    except Exception:                    # pragma: no cover
+        return False
+    return out.upper().startswith("CHANGING")
 
 # --------------------------------------------------------------------------- #
 # Gate 1 — the triage: classify BEFORE touching anything                        #
@@ -630,14 +803,10 @@ _GREETING_RE = re.compile(
     r"how are you(?: doing)?|how(?:'s| is) it going|what's up|"
     r"nice to (?:meet you|see you))[\s!.,?]*$", re.I)
 # row one, second half — the ask is about lava itself, not the world:
-# identity questions have no retrievable subject, whichever store you ask
-_SELF_RE = re.compile(
-    r"^(?:who|what) (?:are|r) (?:you|u)\b|"
-    r"who (?:made|built|created|designed|developed|wrote|coded|"
-    r"programmed) you\b|"
-    r"who(?:'s| is| was) your (?:creator|maker|developer|author|owner)\b|"
-    r"what(?:'s| is) your name\b|tell me about yourself\b|"
-    r"are you (?:an? )?(?:human|person|robot|bot|ai)\b", re.I)
+# identity questions have no retrievable subject, whichever store you
+# ask. The classifier lives in lava.about (``identity_ask``) next to
+# the author it names, shared with the agentic loop's system prompt so
+# both paths agree on which asks are identity asks
 # row five — a bare REFERENCE: the ask points at something earlier ("the
 # second one", "that file", "make it a pdf") instead of naming its own
 # subject. Deliberately narrow: only unambiguously referential shapes, so
@@ -676,7 +845,7 @@ def _is_meta(question: str) -> bool:
     q = (question or "").strip()
     if not q:
         return True
-    if _GREETING_RE.match(q) or _SELF_RE.search(q):
+    if _GREETING_RE.match(q) or identity_ask(q):
         return True
     d = decompose(q)
     if d.terms or d.sides or d.constraints or d.predicate != OPEN:
@@ -795,6 +964,40 @@ _SEND_RE = re.compile(
     r"\b(send|ship|export|download|give me)\b.*\b"
     r"(file|report|summary|csv|data|document|it|them|the)\b", re.I)
 _FILE_NAME_RE = re.compile(r"\b([A-Za-z0-9][\w .-]{0,60}\.[A-Za-z0-9]{1,6})\b")
+# The eyes' vocabulary (see plan_tools' image rows): what an ask about
+# a picture sounds like, which extensions ARE images, and which are
+# the containers that carry them. The two FILE regexes are stricter
+# than _FILE_NAME_RE on purpose — no spaces — so an ask's own words
+# can never end up inside a filename ("what does red.png" is not a
+# file). _ASK_OPEN_RE guards the direct-file row against hijacking a
+# delivery ask ("send me red.png" is not a look): an ask that OPENS
+# with a question word wants the file's content, not its shipment.
+_IMAGE_WORDS_RE = re.compile(
+    r"\b(picture|photo|photograph|image|figure|chart|diagram|graph|"
+    r"drawing|illustration|screenshot|logo|map|icon|sketch|plot|"
+    r"thumbnail|scan)\w*\b", re.I)
+# The extensions that ARE images are the ONE shared vocabulary,
+# lava.defaults.IMAGE_EXTS — the same list the file tools' zip-extractor
+# filters by — and the filename alternation is DERIVED from it,
+# longest-first so an extension that is a prefix of another (jpg/jpeg,
+# tif/tiff) can never shadow its longer twin. The set that recognizes
+# an image URL and the pattern that finds an image filename in an ask
+# are one list now, never two encodings that could disagree about what
+# an image is (the pair this replaces — a suffix set written beside
+# its own regex twin, plus a container set nothing ever read — was
+# exactly that).
+_IMAGE_EXT_ALT = "|".join(
+    sorted((e.lstrip(".") for e in IMAGE_EXTS), key=lambda x: (-len(x), x)))
+_IMAGE_URL_RE = re.compile(r"\b(https?://[^\s<>\"')\]]+)", re.I)
+_IMAGE_FILE_RE = re.compile(
+    rf"\b([\w.-]+\.(?:{_IMAGE_EXT_ALT}))\b", re.I)
+_CONTAINER_FILE_RE = re.compile(
+    r"\b([\w.-]+\.(?:pdf|docx|pptx|xlsx))\b", re.I)
+_ASK_OPEN_RE = re.compile(
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?"
+    r"(?:what|who|when|where|why|how|which|is|are|does|do|describe|"
+    r"tell\s+me|explain|read|look\s+at|show|analy[sz]e|identify|"
+    r"name|transcribe)\b", re.I)
 
 
 def plan_tools(question: str, ctx: ToolContext) -> list[tuple[str, dict]]:
@@ -802,8 +1005,8 @@ def plan_tools(question: str, ctx: ToolContext) -> list[tuple[str, dict]]:
 
     The plan mirrors how a careful agent reads the question: status
     first (cheap), then the request's own intent (command / grep /
-    summarize / analyze / web), and the corpus retrieval as the
-    workhorse default — reading the strongest hit after retrieving, so
+    summarize / analyze / the eyes / web), and the corpus retrieval as
+    the workhorse default — reading the strongest hit after retrieving, so
     the answer is built from text that was actually READ, not from a
     retrieval snippet alone.
     """
@@ -833,20 +1036,50 @@ def plan_tools(question: str, ctx: ToolContext) -> list[tuple[str, dict]]:
         if pattern:
             return [("grep", {"pattern": pattern, "path": ".",
                               "context": 1})]
-    # --- time-sensitive / web: search, then read the best page -------- #
-    # Gate 1 triage first: an explicit web request outranks every
-    # inference (an instruction beats a guess), and an INTERNAL fact —
-    # a named document, ours-words, or the corpus's own terms covering
-    # the ask — stays in the corpus even when a recency marker whispers
-    # "web": the web has nothing to say about the user's own documents.
-    if _QUESTION_RE_MARKERS.search(q) and (
-            _EXPLICIT_WEB_RE.search(q) or not _internal_question(q, ctx)):
-        engine = "news" if _NEWS_RE.search(q) else "web"
+    # --- the eyes: an ask about an image (extract, then analyze) ----- #
+    # Documents are containers — a docx/pptx/xlsx IS a zip with its
+    # media in word/media/ &c., a PDF embeds its pictures — so an ask
+    # about a picture in one plans the extraction (read_file
+    # mode=images, offline-safe: no model needed to walk a zip), then
+    # the look at what came out (__IMAGES_TOP__ carries the first
+    # image's path; the look itself is the vision model's, and says so
+    # honestly when the service is not configured). An image already
+    # on disk or an image URL skips straight to the look. The ask
+    # itself rides along as the prompt — the question IS what to ask
+    # about the picture.
+    m = _IMAGE_URL_RE.search(q)
+    if m:
+        url = m.group(1).rstrip(".,;:!?")
+        if _IMAGE_WORDS_RE.search(q) or \
+                Path(url).suffix.lower() in IMAGE_EXTS:
+            return [("view_image", {"url": url, "prompt": q})]
+    m = _IMAGE_FILE_RE.search(q)
+    if m and (_IMAGE_WORDS_RE.search(q) or _ASK_OPEN_RE.match(q)):
+        return [("view_image", {"path": m.group(1), "prompt": q})]
+    m = _CONTAINER_FILE_RE.search(q)
+    if m and _IMAGE_WORDS_RE.search(q):
         return [
-            ("search", {"query": _search_query(q), "engine": engine,
-                        "depth": _search_depth(q), "max_results": 5}),
-            ("fetch_content", {"url": SEARCH_TOP}),
+            ("read_file", {"path": m.group(1), "mode": "images"}),
+            ("view_image", {"path": IMAGES_TOP, "prompt": q}),
         ]
+    # --- time-sensitive / web: search, then read the best pages -------- #
+    # Gate 1 triage first, the claim-verification fork: an INTERNAL fact
+    # (a named document, ours-words, or the corpus's own terms covering
+    # the ask) stays in the corpus even when a recency marker whispers
+    # "web" — the web is irrelevant to the user's own documents. An
+    # explicit web request outranks every inference (an instruction
+    # beats a guess). And a PUBLIC fact — an ask that is not internal
+    # with NOTHING indexed behind it — is a web ask outright: the
+    # corpus has nothing to say about a question it holds no documents
+    # for, so the search engine is picked by whether the fact MOVES
+    # (news, dated) or not (web, undated), and the plan fetches the
+    # primary page AND a second, different-site page for the
+    # cross-reference.
+    if _EXPLICIT_WEB_RE.search(q):
+        return _web_plan(q, ctx)
+    internal = _internal_question(q, ctx)
+    if not internal and (_marker_re("web").search(q) or _corpus_empty(ctx)):
+        return _web_plan(q, ctx)
     # --- analyze tabular data: write the analyzer, run it ------------- #
     if _ANALYZE_RE.search(q):
         csv = _first_data_file(ctx)
@@ -913,6 +1146,33 @@ def _retrieval_args(q: Question, query: str, limit: int) -> dict:
     if q.constraints.get("doc"):
         args["file"] = q.constraints["doc"]
     return args
+
+
+def _web_plan(question: str, ctx: ToolContext | None = None) -> list:
+    """The web turn's plan: search — the engine picked by whether the
+    fact MOVES (news, whose results carry a date; web, undated, for
+    stable facts) — then fetch the PRIMARY page and, beside it, a
+    second page from a DIFFERENT site: cross-reference is a step in the
+    plan, not an accident (two pages on one site are one source). The
+    two fetches share nothing but the search, so they form a FORK
+    group and run concurrently; the placeholders pick the urls after
+    the search's ranking is known. The verdict carries the turn's
+    context: a live gateway referees a marker-less ask by the
+    property; offline, the markers decide."""
+    engine = "news" if _changing_verdict(question, ctx) else "web"
+    return [
+        # prefetch=1: the search VERIFIES its leads on-page in-call —
+        # the query's own terms are grepped on the fetched pages and
+        # the first page that carries them wins (never answer from an
+        # unverified snippet when a page will do)
+        ("search", {"query": _search_query(question), "engine": engine,
+                    "depth": _search_depth(question), "max_results": 5,
+                    "prefetch": 1}),
+        ("fork", [
+            ("fetch_content", {"url": SEARCH_TOP}),
+            ("fetch_content", {"url": SEARCH_TOP_2}),
+        ]),
+    ]
 
 
 def _search_query(q: str) -> str:
@@ -1004,6 +1264,18 @@ for i, name in enumerate(header):
 # the composer                                                                  #
 # --------------------------------------------------------------------------- #
 
+def _extracted_images(read: ToolResult | None) -> list:
+    """The images an images-mode read_file pulled to disk — the list
+    ``__IMAGES_TOP__`` resolves its path from and the composer's vision
+    branch counts. A read that is not an extraction (text/tables mode,
+    a failed call) carries no images list: empty, never an error — the
+    placeholder skips the look, the composer says what happened."""
+    if read is None or not read.ok:
+        return []
+    images = (read.data or {}).get("images")
+    return [str(p) for p in images] if isinstance(images, list) else []
+
+
 def compose_answer(question: str, ctx: ToolContext, trace: list[dict],
                    agent: Agent, results: dict[str, ToolResult]) -> dict:
     """Build the answer event from the trace's tool results.
@@ -1015,7 +1287,7 @@ def compose_answer(question: str, ctx: ToolContext, trace: list[dict],
     matched; WEB_ANSWERED — the web tools carried the answer;
     REFUSED+UNSAFE — a command the pipeline refuses to run.
     """
-    base = {"via": "chat", "tools": trace}
+    base = {"tools": trace}
 
     # --- status turns: describe the context + toolkit ------------------ #
     status = results.get("context_status")
@@ -1054,9 +1326,24 @@ def compose_answer(question: str, ctx: ToolContext, trace: list[dict],
                         "inspect.",
                 "outcome": "REFUSED", "verdict": "UNSAFE"}
 
-    # --- web turns: compose from the fetched page --------------------- #
+    # --- web turns: compose from the fetched pages --------------------- #
+    # the forked plan fetched TWO pages (primary + corroborator): any
+    # readable one carries the answer — the last-declared child is not
+    # special (a failed corroborator must not bury a readable primary,
+    # and a readable corroborator must not be buried by a failed one).
+    # A fetch that 'succeeded' onto a client-side-redirector shell is
+    # NOT a readable page (the tool says so as data: kind=shell) — it
+    # counts as unreadable here, so the turn concedes honestly instead
+    # of quoting two words of JS-shell chrome as evidence.
     fetch = results.get("fetch_content")
-    if fetch is not None and fetch.ok:
+    fetches = _fetch_results(results) or \
+        ([fetch] if isinstance(fetch, ToolResult) else [])
+    if not fetches:
+        prefetched = _prefetched_fetch(results)
+        if prefetched is not None:
+            fetch, fetches = prefetched, [prefetched]
+    if any(f.ok and (f.data or {}).get("kind") != "shell"
+           for f in fetches):
         return _web_answer(question, fetch, results, base)
     search = results.get("search")
     if search is not None and (not search.ok or
@@ -1083,6 +1370,19 @@ def compose_answer(question: str, ctx: ToolContext, trace: list[dict],
         # behind a corpus answer that never ran
         return _unreadable_page_answer(
             fetch, (search.data or {}).get("results") or [], base)
+
+    # --- vision turns: the eyes answered, or honestly couldn't -------- #
+    # An ask about a picture ran the extract→analyze pair (or a lone
+    # look). The look's own result is the answer when it worked; when
+    # it didn't, the extraction that DID work is still said — the
+    # assistant degraded honestly, never a silent fallthrough into a
+    # corpus answer about a question no search could serve.
+    view = results.get("view_image")
+    read = results.get("read_file")
+    ran_extraction = read is not None and isinstance(
+        (read.data or {}).get("images"), list)
+    if view is not None or ran_extraction:
+        return _vision_answer(view, read, base)
 
     # --- Gate 1, row one: meta / greeting — the zero-tool answer ------ #
     # nothing ran (the plan was empty by triage) and nothing else above
@@ -1136,6 +1436,53 @@ def compose_answer(question: str, ctx: ToolContext, trace: list[dict],
                         "and ask me anything in them.",
                 "outcome": "REFUSED", "verdict": None}
     return _corpus_answer(q, ran, files, hits, reads, base)
+
+
+def _vision_answer(view: ToolResult | None, read: ToolResult | None,
+                   base: dict) -> dict:
+    """The eyes' turn: the look's description when it worked, the
+    honest degradation when it couldn't. The extraction (when one ran)
+    is reported either way — the images it wrote to disk are real work
+    the ask produced, and an empty extraction IS the answer ("no
+    pictures in that document"), never an error dressed up as one.
+    Offline this is the $0 path's own contract: the extraction
+    walks a zip with no model involved, and the look says exactly why
+    it can't look."""
+    images = _extracted_images(read)
+    name = Path(str((read.data or {}).get("path", ""))).name \
+        if read is not None else ""
+    if view is not None and view.ok:
+        text = " ".join(str((view.data or {}).get("description", ""))
+                        .split())
+        return {**base, "type": "answer",
+                "text": (text[:_MAX_ANSWER_CHARS]
+                         or "(the vision model returned nothing)"),
+                "outcome": "ANSWERED", "verdict": None}
+    if view is not None and not view.ok:
+        error = (view.summary or "the vision chain failed").rstrip(".")
+        if images:
+            out_dir = (read.data or {}).get("out_dir", "media")
+            return {**base, "type": "answer",
+                    "text": f"I pulled {len(images)} image(s) out of "
+                            f"{name} (saved under {out_dir}), but I can't "
+                            f"look at them: {error}. The files are on "
+                            f"disk — with the model service configured "
+                            f"(an API key) I'd describe what they show.",
+                    "outcome": "REFUSED", "verdict": None}
+        return {**base, "type": "answer",
+                "text": f"I can't look at that image: {error}.",
+                "outcome": "REFUSED", "verdict": None}
+    # the look was skipped: either the container wouldn't open, or it
+    # opened and carried no pictures at all
+    if read is not None and not read.ok:
+        error = (read.data or {}).get("error", "see the trace")
+        return {**base, "type": "answer",
+                "text": f"Couldn't look inside: {error}",
+                "outcome": "REFUSED", "verdict": None}
+    return {**base, "type": "answer",
+            "text": f"{name} carries no embedded images — there's "
+                    f"nothing to look at.",
+            "outcome": "ANSWERED", "verdict": None}
 
 
 def _corpus_answer(q: Question, ran: list[str], files: int,
@@ -1322,6 +1669,31 @@ def _llm_down_answer(gap: dict, exc: LLMUnavailable) -> dict:
             "citations": []}
 
 
+def _web_down_answer(answer: dict, exc: LLMUnavailable,
+                     results: dict) -> dict:
+    """The web-turn twin of ``_llm_down_answer``: the loop's service
+    death landed on a turn whose trace has a search but NO fetch — the
+    composer's unreadable/unfetchable concession would claim the pages
+    could not be read when in fact NO page was ever attempted (the
+    model service died between the search and the first fetch). The
+    honest words name the service failure ({failures}, the gateway
+    chain's own exception) and keep the leads visible ({count}, {name}
+    — the search's own data, not re-derived); the outcome is ERROR, so
+    a transient outage's answer never freezes into the replay store
+    (``_is_answered_turn`` skips ERROR)."""
+    sr = results.get("search")
+    hits = (sr.data or {}).get("results") or [] if sr is not None else []
+    top = hits[0] if hits else {}
+    template = load_prompts()["web_answer_service_down"]
+    text = template.replace(
+        "{count}", str(len(hits))).replace(
+        "{name}", str(top.get("title") or top.get("url")
+                      or "the top result")).replace(
+        "{failures}", str(exc).strip() or "every configured model failed")
+    return {**answer, "text": text, "outcome": "ERROR",
+            "verdict": "UNSUPPORTED", "citations": []}
+
+
 def _search_results(results: dict) -> list[ToolResult]:
     """Every local_search the turn ran, in run order (the per-step
     ``local_search#seq`` results — see Agent._execute): both sides of
@@ -1341,6 +1713,40 @@ def _read_results(results: dict) -> list[ToolResult]:
     found: list[tuple[int, ToolResult]] = []
     for key, value in results.items():
         if isinstance(value, ToolResult) and key.startswith("read_file#") \
+                and key.split("#", 1)[1].isdigit():
+            found.append((int(key.split("#", 1)[1]), value))
+    found.sort(key=lambda pair: pair[0])
+    return [value for _seq, value in found]
+
+
+def _prefetched_fetch(results: dict) -> ToolResult | None:
+    """The search tool's in-call page read (``prefetch=1``) IS a fetch:
+    when the turn never ran an explicit fetch_content, the prefetched
+    page is surfaced as the fetch it represents — the degraded composer
+    then answers from real page text instead of conceding that nothing
+    was read (which would be a lie: the page WAS read, in-call)."""
+    search = results.get("search")
+    if not isinstance(search, ToolResult) or not search.ok:
+        return None
+    hits = (search.data or {}).get("results") or []
+    page = hits[0].get("page") if hits else None
+    if not isinstance(page, dict) or not page.get("text"):
+        return None
+    url = page.get("url") or ""
+    summary = f"{url.split('/')[2] if '//' in url else url}: " \
+              f"{page.get('kind', 'html')} (read in-call by search)"
+    return ToolResult("fetch_content", True, page, summary=summary)
+
+
+def _fetch_results(results: dict) -> list[ToolResult]:
+    """Every fetch_content the turn ran, in run order — the web
+    composer reads them ALL: the forked plan fetched the primary page
+    and the corroborating one, and a sequential plan may have fetched
+    just the one. Run order is the plan's ranking (primary first)."""
+    found: list[tuple[int, ToolResult]] = []
+    for key, value in results.items():
+        if isinstance(value, ToolResult) and \
+                key.startswith("fetch_content#") \
                 and key.split("#", 1)[1].isdigit():
             found.append((int(key.split("#", 1)[1]), value))
     found.sort(key=lambda pair: pair[0])
@@ -1401,15 +1807,82 @@ def _index_stats(results: dict) -> dict | None:
     return None
 
 
-# rule 3's url signals: paths and hosts where the ISSUING BODY publishes
-# the fact itself — the official docs, the release notes, the filing,
-# the press release. A blog summarizing it is none of these; the source
-# that created the fact is the one that knows when it changed.
-_PRIMARY_URL_RE = re.compile(
-    r"(?:^|//|/|\.)docs\."            # docs.example.com — the official docs
-    r"|/releases?/|/changelog|/press(?:-release)?s?/|/announcements?/"
-    r"|/news/|/security-advis"        # official news / advisory pages
-    r"|filings?\.sec\.gov|/Archives/edgar", re.I)   # the filing itself
+# rule 3's url signals — DATA, not code, like the triage markers: the
+# paths and hosts where the ISSUING BODY publishes the fact itself (the
+# official docs, the release notes, the filing, the press release) live
+# in settings.yaml (triage.primary_url_patterns). A blog summarizing it
+# is none of these; the source that created the fact is the one that
+# knows when it changed. Compiled once per content (settings.yaml is
+# mtime-cached, so a re-read is cheap), case-blind.
+_PRIMARY_URL_CACHE: tuple[tuple[str, ...], re.Pattern] | None = None
+
+
+def _primary_url_re() -> re.Pattern:
+    """The issuing-body url signals as one compiled alternation, built
+    from settings.yaml's triage.primary_url_patterns (cached by
+    content — the file re-read finds the cache invalid). Every entry is
+    a regex fragment, joined with '|'; the empty vocabulary matches
+    nothing — no page is primary, every web answer is labeled secondary
+    until the file says otherwise."""
+    global _PRIMARY_URL_CACHE
+    patterns = tuple(str(p).strip() for p in
+                    settings()["triage"]["primary_url_patterns"]
+                    if str(p).strip())
+    if _PRIMARY_URL_CACHE is not None and _PRIMARY_URL_CACHE[0] == patterns:
+        return _PRIMARY_URL_CACHE[1]
+    pattern = re.compile("|".join(patterns), re.I) if patterns \
+        else re.compile(r"(?!)")        # empty vocabulary: nothing matches
+    _PRIMARY_URL_CACHE = (patterns, pattern)
+    return pattern
+
+
+def _fetch_candidates(search: ToolResult | None, count: int = 2) -> list[str]:
+    """The pages worth fetching, best first, deduped by HOST — the
+    cross-reference's fetch list. Rule 3's score ranks every result
+    (the issuing body's own page +2, a dated one +1, a TITLE that
+    speaks the query's own terms scores by how many it speaks — an
+    engine can rank a literal python-snake story first for a
+    python-VERSION ask, and the question's terms in the title are the
+    topical vote; the engine's
+    ranking breaks ties — first-with-max wins, never overridden by
+    this score), then hosts dedupe the walk: two pages on one site are
+    one source, so the SECOND candidate is the best result from a
+    DIFFERENT site — the corroborator. ``count`` caps the list; one
+    candidate means a single-source answer, labeled as one."""
+    if search is None or not search.ok:
+        return []
+    query = str((search.data or {}).get("query") or "")
+    q_terms = content_terms(query) or None
+    scored: list[tuple[int, int, str]] = []
+    for i, hit in enumerate((search.data or {}).get("results", [])):
+        url = hit.get("url", "")
+        if not url.startswith("http"):
+            continue
+        score = 1
+        if _primary_url_re().search(url):
+            score += 2          # the issuing body's own page
+        if hit.get("published"):
+            score += 1           # dated: recency is provable
+        if q_terms:
+            # the topical vote, by COUNT: a title that speaks more of
+            # the question's own words is the better page to read (an
+            # engine can rank a literal python-snake story first for a
+            # python-VERSION ask; both match 'python', but only the
+            # real story matches 'version' and 'stable' too)
+            score += len(content_terms(str(hit.get("title") or "")) & q_terms)
+        scored.append((-score, i, url))
+    scored.sort()                # stable: ties keep the engine's order
+    out: list[str] = []
+    hosts: set[str] = set()
+    for _score, _i, url in scored:
+        host = urlsplit(url).netloc.lower()
+        if host in hosts:
+            continue
+        hosts.add(host)
+        out.append(url)
+        if len(out) >= count:
+            break
+    return out
 
 
 def _best_search_url(search: ToolResult | None) -> str | None:
@@ -1419,30 +1892,16 @@ def _best_search_url(search: ToolResult | None) -> str | None:
     summarizing it, and a dated result beats an undated one (its
     recency is at least provable). First wins ties — the tool's ranking
     is the tiebreaker, never overridden by this score."""
-    if search is None or not search.ok:
-        return None
-    best_url: str | None = None
-    best_score = 0
-    for hit in (search.data or {}).get("results", []):
-        url = hit.get("url", "")
-        if not url.startswith("http"):
-            continue
-        score = 1
-        if _PRIMARY_URL_RE.search(url):
-            score += 2          # the issuing body's own page
-        if hit.get("published"):
-            score += 1          # dated: recency is provable
-        if score > best_score:
-            best_url, best_score = url, score
-    return best_url
+    candidates = _fetch_candidates(search, count=1)
+    return candidates[0] if candidates else None
 
 
 def _web_answer(question: str, fetch: ToolResult, results: dict,
                 base: dict) -> dict:
     """A web answer opens with the fact (no announcement — the trace
     chips already said search + fetch): extractive sentences from the
-    fetched page, its citation being that page alone — and DATED
-    evidence only, per the recency discipline:
+    fetched page, cited — and DATED evidence only, per the recency
+    discipline:
 
     * rule 2 — the PAGE's own publication date (fetch_content reads it
       off the page) leads; the search listing's date is the fallback,
@@ -1451,47 +1910,114 @@ def _web_answer(question: str, fetch: ToolResult, results: dict,
     * rule 4 — a page that shows no date anywhere is marked UNDATED —
       never dressed up as current (an undated number is not a current
       number); when the page and its listing disagree, the page's date
-      leads and the listing's is said, not hidden.
-
-    (Multi-source conflicts — two fetched pages disagreeing — are the
-    loop's to compose; this rules path fetches one page, so the
-    conflict it can see is page-vs-listing, and it says that one.)"""
-    page = fetch.data or {}
-    text = str(page.get("text", ""))
-    src = page.get("url", "")
-    q_terms = content_terms(question)
-    picked: list[str] = []
-    for sent in split_sentences(text):
-        if len(sent) < 30 or len(picked) >= 4:
-            continue
-        if content_terms(sent) & q_terms:
-            picked.append(sent)
+      leads and the listing's is said, not hidden;
+    * rule 5 — a dated figure's AGE is computed against the host clock
+      (``lava.utils.age_words``, from the ts the tools parsed — never
+      re-derived from a year string) and stated in the lead: "Reported
+      2026-11-30 (2 days old):", the reader spared the arithmetic. And
+      it is ENFORCED, not just stated: for an ask whose fact MOVES
+      (``_is_changing``), evidence older than ``search.stale_after_days``
+      is labeled stale and the verdict capped at PARTIAL — corroboration
+      may stand, SUPPORTED never blesses stale evidence for a moving
+      fact (a stable fact may rest on an old page: a definition does
+      not expire, and no stale label fires for it);
+    * the cross-reference — the plan fetched a SECOND page from a
+      different site (``_web_plan``): when it states the same thing,
+      its own sentence is quoted beside the answer and it joins the
+      citations; when its date disagrees with the primary's, the
+      disagreement is said, never averaged (the primary page's leads,
+      it is the better-sourced one); when there is no second page — or
+      it never answered — the answer is labeled single-source; and when
+      the page the answer rests on is not the issuing body's own (rule
+      3's url signals), it is labeled secondary. The LABELS are
+      prompts.yaml's (``web_answer_*``) — words from the file, facts
+      from the tools, nothing user-facing written here.
+    """
+    prompts = load_prompts()
+    # shells excluded: a fetched redirector page (kind=shell) is a
+    # technical success with nothing readable inside — the composer
+    # reads only pages that carry text
+    pages = [p for p in _fetch_results(results) or [fetch]
+             if p is not None and p.ok and isinstance(p.data, dict)
+             and (p.data or {}).get("kind") != "shell"]
     search = results.get("search")
     search_results = (search.data or {}).get("results", []) if search else []
-    listed = ""                            # what the search listing claimed
-    for hit in search_results:
-        if hit.get("url") == src:
-            listed = hit.get("published") or ""
-            break
-    on_page = str(page.get("published") or "")   # rule 2: the page's own
-    published = on_page or listed                # the page beats the listing
+
+    def page_facts(result: ToolResult) -> dict:
+        """One fetched page's evidence: its text, its url, the date on
+        the PAGE itself (rule 2) with the listing's as fallback, the
+        sentences that answer the ask — and the ts that date parses
+        to (rule 5: the age's anchor — the fetch attached it, or the
+        date strings re-parse, whichever the page offered)."""
+        page = result.data or {}
+        q_terms = content_terms(question)
+        picked = [sent for sent in split_sentences(str(page.get("text", "")))
+                  if len(sent) >= 30 and content_terms(sent) & q_terms][:4]
+        listed = ""
+        for hit in search_results:
+            if hit.get("url") == page.get("url"):
+                listed = hit.get("published") or ""
+                break
+        on_page = str(page.get("published") or "")
+        ts = (page.get("published_ts")          # attached by the fetch
+              or _parse_date(on_page) or _parse_date(listed))
+        return {"page": page, "src": str(page.get("url") or ""),
+                "picked": picked, "listed": listed, "on_page": on_page,
+                "published": on_page or listed, "ts": ts}
+
+    facts = [page_facts(p) for p in pages]
+    if not facts:
+        return _unreadable_page_answer(fetch, search_results, base)
+    primary = facts[0]
+    corroborator = facts[1] if len(facts) > 1 else None
+    # the primary page never answered, but the second source did:
+    # compose from the one that speaks (still extractive, still cited)
+    if not primary["picked"] and corroborator and corroborator["picked"]:
+        primary, corroborator = corroborator, None
+
+    page, src, picked = primary["page"], primary["src"], primary["picked"]
+    listed, on_page, published = (primary["listed"], primary["on_page"],
+                                   primary["published"])
+    ts, age = primary["ts"], age_words(primary["ts"])
     conflict = bool(on_page and listed and on_page != listed)
     if published:
-        lead = f"Reported {published}: "
+        lead = prompts["web_answer_dated_lead"].replace("{date}", published)
+        # rule 5: the computed age rides the lead — "Reported {date}
+        # ({age}): " — the reader never does the date math. A date that
+        # won't parse back to a ts keeps its slot dropped rather than
+        # a guessed age beside it
+        if age:
+            lead = lead.replace("{age}", age)
+        else:
+            lead = lead.replace(" ({age})", "")
     else:
         # rule 4: an undated figure is marked undated — never dressed
         # up as current (an undated number is not a current number)
-        lead = ("Undated — no publication date on the page or in the "
-                "listing, not verified current: ")
+        lead = prompts["web_answer_undated_lead"]
+    # rule 5's enforcement: for a fact that MOVES, dated evidence past
+    # the window is labeled stale and its verdict capped — computed
+    # here against the host clock, never judged from the year string.
+    # The window is data (search.stale_after_days, matching the news
+    # engine's week default); a stable fact never trips this — an old
+    # page is a fine place for a definition to live
+    stale = ""
+    if ts is not None and _changing_verdict(question):
+        try:
+            window = float(settings()["search"]["stale_after_days"])
+        except (KeyError, TypeError, ValueError):
+            window = 7.0
+        if age_seconds(ts) / 86400 > window:
+            stale = prompts["web_answer_stale"].replace("{age}", age)
     # rule 4: a disagreement is said, not hidden or averaged — the
     # page's date leads (it is the better-sourced date), the listing's
     # is named after the fact
-    note = (f" (the page itself shows {on_page}; the search listing "
-            f"said {listed})") if conflict else ""
-    if not picked:                            # page didn't answer: say so
+    note = (prompts["web_answer_date_note"]
+            .replace("{on_page}", on_page)
+            .replace("{listed}", listed)) if conflict else ""
+    if not picked:                            # no page answered: say so
         return {**base, "type": "answer",
-                "text": f"{lead}I fetched {src} but it doesn't answer that "
-                        "— want me to try another result?",
+                "text": lead + prompts["web_answer_page_mute"]
+                        .replace("{url}", src),
                 "outcome": "WEB_ANSWERED", "verdict": "PARTIAL",
                 "citations": []}
     answer = " ".join(picked)[:_MAX_ANSWER_CHARS]
@@ -1500,10 +2026,56 @@ def _web_answer(question: str, fetch: ToolResult, results: dict,
     # nothing cites is not a reference — the row below the bubble must
     # not grow one
     citations: list[str] = [_cite_with_date(src, published)]
-    return {**base, "type": "answer",
-            "text": f"{lead}{answer}{note} [1]",
-            "verdict": "SUPPORTED" if len(picked) > 1 else "PARTIAL",
-            "outcome": "WEB_ANSWERED", "citations": citations}
+    text = f"{lead}{answer}{note} [1]"
+    # corroboration is what earns SUPPORTED — a page alone, however
+    # many of its sentences carried the answer, is a PARTIAL (the
+    # single-source label below says the same in words)
+    verdict = "PARTIAL"
+    # --- the cross-reference (a second page from a different site) --- #
+    corroborated = False
+    if corroborator is not None and corroborator["picked"]:
+        # topical corroboration, checked not assumed: the second page's
+        # answer and the first's must share content terms — the same
+        # subject, independently stated
+        corroborated = bool(
+            content_terms(" ".join(corroborator["picked"]))
+            & content_terms(" ".join(picked)))
+        c_src = corroborator["src"]
+        c_published = corroborator["published"]
+        if corroborated:
+            host = urlsplit(c_src).netloc or c_src
+            quote = corroborator["picked"][0][:140]
+            clause = prompts["web_answer_corroborated"] \
+                .replace("{host}", host).replace("{quote}", quote)
+            text += f" ({clause} [2])"
+            citations.append(_cite_with_date(c_src, c_published))
+            verdict = "SUPPORTED"
+            # a dated disagreement between two corroborating pages is
+            # said, not hidden (discrepancy is data) — the primary
+            # page's date leads (the better-sourced one), the second's
+            # is named beside it, never averaged away. Only when both
+            # actually state a date; an undated page cannot disagree
+            if published and c_published and published != c_published:
+                clause = prompts["web_answer_date_conflict"] \
+                    .replace("{primary}", published) \
+                    .replace("{other}", c_published)
+                text += f" ({clause})"
+    if not corroborated:
+        # no second page, or the second never said the same thing: one
+        # source alone states the figure — labeled, not disguised
+        text += f" ({prompts['web_answer_single_source']})"
+    if not _primary_url_re().search(src):
+        # the answer rests on a page that is not the issuing body's own:
+        # secondary is a label, not a secret (rule 2)
+        text += f" ({prompts['web_answer_secondary']})"
+    if stale:
+        # dated, corroborated even — but too old for a fact that moves:
+        # the label says the age, the verdict refuses to bless it
+        text += f" ({stale})"
+        verdict = "PARTIAL"
+    return {**base, "type": "answer", "text": text,
+            "verdict": verdict, "outcome": "WEB_ANSWERED",
+            "citations": citations}
 
 
 def _cite_with_date(url: str, published: str) -> str:
@@ -1522,21 +2094,23 @@ def _unreadable_page_answer(fetch: ToolResult | None, leads: list[dict],
     lead, never proof, so nothing is verified here: the answer says
     exactly that (UNVERIFIED is a defined, honest output — never a
     plausible-looking composition from snippets) and offers the lead it
-    could not read, instead of silently dropping it."""
+    could not read, instead of silently dropping it. The words are
+    prompts.yaml's (``web_answer_unreadable`` / ``unfetchable``);
+    the facts ({count}, {name}, {why}) are the tools' own."""
+    prompts = load_prompts()
     top = leads[0] if leads else {}
     name = (top.get("title") or top.get("url") or "the top result")
     if fetch is not None:
         why = str((fetch.data or {}).get("error") or fetch.summary
                   or "the fetch failed")
-        text = (f"The search found {len(leads)} lead(s) — {name} — but I "
-                f"couldn't read the page ({why}). Unverified, then: a "
-                "snippet is a lead, not proof, so I won't quote it as a "
-                "fact. Want me to try another result?")
+        text = (prompts["web_answer_unreadable"]
+                .replace("{count}", str(len(leads)))
+                .replace("{name}", name)
+                .replace("{why}", why))
     else:
-        text = (f"The search found {len(leads)} lead(s) — {name} — but "
-                "none of them is a page I can fetch, so nothing got read "
-                "and nothing is verified. Want me to search again with "
-                "different terms?")
+        text = (prompts["web_answer_unfetchable"]
+                .replace("{count}", str(len(leads)))
+                .replace("{name}", name))
     return {**base, "type": "answer", "text": text,
             "outcome": "WEB_ANSWERED", "verdict": "UNSUPPORTED",
             "citations": []}
@@ -1550,8 +2124,8 @@ def _meta_answer(base: dict, ctx: ToolContext, agent,
     objects the turn already holds — no tool call is needed to say
     them, and none is made).
 
-    An identity ask (``_SELF_RE`` — "who created you", "who are you")
-    also names the AUTHOR — from the package's own metadata
+    An identity ask (``about.identity_ask`` — "who created you", "who
+    are you") also names the AUTHOR — from the package's own metadata
     (``lava.about``, whose single source of truth is pyproject.toml),
     never a string written here. No metadata names one: the line is
     omitted, not invented. A bare greeting keeps the short intro; the
@@ -1566,8 +2140,8 @@ def _meta_answer(base: dict, ctx: ToolContext, agent,
                        corpus.sources(ctx.chat_id or None)]
         except Exception:
             sources = []
-    lines = ["Hi — I'm lava, the assistant on this appliance."]
-    made_by = author() if _SELF_RE.search(question or "") else ""
+    lines = ["Hi — I'm lava, the assistant on this machine."]
+    made_by = author() if identity_ask(question or "") else ""
     if made_by:
         lines.append(f"I was created by {made_by}.")
     if groups:
@@ -1616,8 +2190,7 @@ def _status_answer(status: ToolResult, base: dict, ctx: ToolContext,
 
 def _stack_line(agent: Agent) -> str:
     """The configured model/provider stack, one line — what hello also
-    carries (LLM primary + fallback + temperature, search provider, the
-    voice stack)."""
+    carries (LLM primary + fallback + temperature, search provider)."""
     config = getattr(agent, "config", None)
     if config is None:
         return f"Planner: {agent.planner_kind}." if \
@@ -1625,13 +2198,11 @@ def _stack_line(agent: Agent) -> str:
     s = config.stack_summary()
     llm = s["llm"]
     search = s["search"]
-    voice = s["voice"]
     planner = getattr(agent, "planner_kind", "rules")
     return (f"Planner: {planner} · LLM: {llm['primary']} "
             f"(temp {llm['temperature']}) with {llm['fallback']} as "
             f"fallback{' — configured' if llm['configured'] else ' (no key: rule planner)'} · "
-            f"Search: {search['provider']} (fallback: duckduckgo) · "
-            f"Voice: {voice['vad']} VAD, {voice['asr']} ASR, {voice['tts']} TTS.")
+            f"Search: {search['provider']} (fallback: duckduckgo).")
 
 
 # --------------------------------------------------------------------------- #
@@ -1648,6 +2219,17 @@ def _corpus_stats(ctx: ToolContext) -> dict:
         return {"files": 0, "chunks": 0, "placeholders": 0}
 
 
+def _corpus_empty(ctx: ToolContext) -> bool:
+    """True when this chat has NOTHING indexed (or no corpus is wired
+    at all) — the triage row's own boundary: nothing is internal, so a
+    non-internal ask is a PUBLIC fact and the web is where it lives
+    (the corpus has nothing to say about a question it holds no
+    documents for). An ours-worded or doc-named ask still says internal
+    and stays with the workhorse: an internal miss is a named gap, not
+    a web question."""
+    return _corpus_stats(ctx)["files"] == 0
+
+
 def _first_data_citation(ctx: ToolContext) -> str:
     p = _first_data_file(ctx)
     return p.name if p else ""
@@ -1655,9 +2237,13 @@ def _first_data_citation(ctx: ToolContext) -> str:
 
 # planning placeholders the agent resolves between calls (see
 # Agent._resolve_placeholders): the plan could not know the search's
-# best url or the retrieval's top file when it was written. _1/_2 are
-# the comparison plan's two sides (parallel queries, aligned reads)
+# best url, the retrieval's top file, or which image the extraction
+# pulled out when it was written. _1/_2 are the comparison plan's two
+# sides (parallel queries, aligned reads); SEARCH_TOP_2 is the
+# cross-reference's corroborator (the best result on a second site)
 SEARCH_TOP = "__SEARCH_TOP__"
+SEARCH_TOP_2 = "__SEARCH_TOP_2__"
 CORPUS_TOP = "__CORPUS_TOP__"
 CORPUS_TOP_1 = "__CORPUS_TOP_1__"
 CORPUS_TOP_2 = "__CORPUS_TOP_2__"
+IMAGES_TOP = "__IMAGES_TOP__"

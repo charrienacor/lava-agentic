@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>lava — chat with your documents</title>
+  <title>lava</title>
+  <link rel="icon" type="image/svg+xml" href="lava-logo-orange.svg">
   <link rel="stylesheet" href="lava.css">
   <!-- KaTeX (vendored locally under vendor/katex, no CDN): typesets the
        LaTeX math in answers. Loaded up front — it is a local file;
@@ -241,33 +242,36 @@
           <label class="visually-hidden" for="input">Message</label>
           <input id="input" type="text" placeholder="Type a message..."
                  autocomplete="off" maxlength="4000">
-          <!-- the full-duplex mic button, three states (fullduplex design):
-               IDLE a bare outline mic; LISTENING the button fills orange
-               and the glyph becomes a live waveform; LAVA SPEAKING keeps
-               the waveform — still listening, a barge-in is the point -->
-          <button type="button" class="cbtn btn-mic" id="mic" aria-label="Voice input"
-                  aria-pressed="false" title="Full-duplex voice input — click to talk, click again to stop">
-            <svg class="ic-mic" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"
-                    fill="currentColor"/>
-              <path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3M8 22h8" fill="none"
-                    stroke="currentColor" stroke-width="2" stroke-linecap="round"
-                    stroke-linejoin="round"/>
-            </svg>
-            <!-- the live waveform: seven white bars, rounded ends, center
-                 tallest — the level-meter glyph of the active state.
-                 Proportions mirror the fullduplex design: bars ~4% of
-                 the button, gaps ~5%, tallest bar ~46% -->
-            <svg class="ic-wave" viewBox="0 0 27 24" width="27" height="24"
-                 fill="currentColor" aria-hidden="true">
-              <rect x="0.1"   y="7.75" width="1.9" height="8.5"  rx="0.95"/>
-              <rect x="4.25"  y="5.5"  width="1.9" height="13"   rx="0.95"/>
-              <rect x="8.4"   y="3.25" width="1.9" height="17.5" rx="0.95"/>
-              <rect x="12.55" y="1"    width="1.9" height="22"   rx="0.95"/>
-              <rect x="16.7"  y="3.25" width="1.9" height="17.5" rx="0.95"/>
-              <rect x="20.85" y="5.5"  width="1.9" height="13"   rx="0.95"/>
-              <rect x="25"    y="7.75" width="1.9" height="8.5"  rx="0.95"/>
-            </svg>
+          <!-- full duplex: the mic between the text and the send. Off, it
+               is a ghost — just the glyph, no disc; on, the send
+               button's own circle carrying the animated waveform (the
+               reference sheet's listening state). One click starts the
+               mode, the next stops it — the seam the backend will own
+               later (LAVA_FDX_STATE in, this button's state out) -->
+          <button type="button" class="mic-btn cbtn" id="mic-btn"
+                  aria-label="Start full duplex mode" aria-pressed="false"
+                  title="Full Duplex">
+            <span class="face face-mic">
+              <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+                <path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z"
+                      fill="none" stroke="currentColor" stroke-width="1.8"
+                      stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M6.5 11.5a5.5 5.5 0 0 0 11 0M12 17v4M8.5 21h7"
+                      fill="none" stroke="currentColor" stroke-width="1.8"
+                      stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </span>
+            <span class="face face-wave" aria-hidden="true">
+              <span class="wave">
+                <span style="--h-lo: 32%; --h-hi: 55%; --t: 1.08s; --d: -0.90s"></span>
+                <span style="--h-lo: 40%; --h-hi: 78%; --t: 0.96s; --d: -0.45s"></span>
+                <span style="--h-lo: 30%; --h-hi: 62%; --t: 1.12s; --d: -0.05s"></span>
+                <span style="--h-lo: 46%; --h-hi: 100%; --t: 0.90s; --d: -0.70s"></span>
+                <span style="--h-lo: 34%; --h-hi: 64%; --t: 1.05s; --d: -0.25s"></span>
+                <span style="--h-lo: 42%; --h-hi: 82%; --t: 0.98s; --d: -0.60s"></span>
+                <span style="--h-lo: 30%; --h-hi: 56%; --t: 1.10s; --d: -0.85s"></span>
+              </span>
+            </span>
           </button>
           <button type="submit" class="btn-send" id="send" aria-label="Send">
             <svg class="ic-send" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
@@ -304,7 +308,7 @@
       </header>
       <div class="sources-body" id="sources-body">
         <p class="sources-empty" id="sources-empty">
-          no sources in this chat yet — add files with + to start
+          no sources in this chat yet
         </p>
       </div>
     </aside>
@@ -330,6 +334,9 @@
 
   <script src="vendor/katex/katex.min.js"></script>
   <script src="vendor/katex/auto-render.min.js"></script>
+  <script src="markup.js"></script>
+  <script src="speech.js"></script>
+  <script src="fdx.js"></script>
   <script src="lava.js"></script>
 </body>
 </html>

@@ -1,0 +1,164 @@
+# The Full-Duplex voice pipeline (Pipecat) — as data, not code.
+#
+# Everything the fdx backend runs on lives HERE and in .env; the Python
+# never hardcodes a model, a port or a path. Environment variables always
+# win over this file (LAVA_FDX_* — see lava/fdx/__init__.py for the whole
+# list), so a deployment can flip the stack without a release.
+#
+# Sections marked "(pitfall N)" map to the eight production pitfalls;
+# FDX-README.md has the full mapping.
+
+server:
+  # Where the mic button's WebSocket lands. The console's JS builds the
+  # URL from these two (wss:// when the page is https).
+  host: 127.0.0.1
+  port: 8755
+
+audio:
+  # ONE rate everywhere (AEC-stable, pitfall 1): Piper voices are 16 kHz
+  # natives, so 16000 keeps STT and TTS on the same clock with no resample
+  # on the wire. Change this only with a voice file that says otherwise.
+  sample_rate: 16000
+  channels: 1
+  # ms per WebSocket binary message (20 ms = 320 B of 16-bit mono PCM).
+  frame_ms: 20
+  # MIC CONDITIONING — a "sensitive" mic hears keyboards, fans and the
+  # agent's own playout as speech (phantom transcripts, false barge-ins).
+  # "rnnoise" runs the RNNoise RNN over the inbound audio BEFORE the VAD
+  # and the STT see it (the filter resamples to 48 kHz internally);
+  # "none" passes the raw mic through.
+  noise_filter: rnnoise
+  # Silero VAD's speech threshold (0..1): the default 0.7 is eager in a
+  # noisy room — 0.8 only commits to clearly voiced speech.
+  vad_confidence: 0.8
+
+stt:
+  # ASR: Whisper Large v3 Turbo through Groq. The model NAME is data.
+  provider: groq-whisper
+  model: whisper-large-v3-turbo
+  base_url: https://api.groq.com/openai/v1
+  language: en-US
+  # (pitfall 8) transcripts born during double-talk (the agent was still
+  # speaking when this audio was captured) are suspect: drop them unless
+  # they clear this many characters of fresh speech after the barge-in.
+  echo_guard_min_chars: 4
+  # The turn-stop strategy's safety net ("the final transcript never
+  # came" timeout): p99 seconds from speech end to final transcript.
+  # Unset = pipecat's shipped benchmark value (1.54 s for this Groq
+  # model, measured at the VAD benchmark window of 0.2 s — keep
+  # turn.vad_stop_ms at 200 and it holds). Re-ran the benchmark with
+  # your own windows? Put the number here.
+  # ttfs_p99_latency: 1.54
+
+llm:
+  # The fallback CHAIN, tried in order (same mechanics as settings.yaml's
+  # llm.models): gemini-3.5-flash-lite -> gemini-4-hydrogen ->
+  # gemini-3.8-flash. Swap models HERE; the code reads the list.
+  models:
+    - gemini-3.5-flash-lite     # fastest + cheapest: the everyday turns
+    - gemini-4-hydrogen         # stronger, takes over on failure
+    - gemini-3.8-flash          # the stable last resort
+  temperature: 0.4              # a voice wants a little more life than
+                                # the text agent's 0.02, still boring
+                                # enough to plan against reliably
+  # Seconds with no streamed token before a model in the chain is
+  # considered stuck and the next one takes the turn.
+  idle_timeout_s: 8.0
+
+tts:
+  # TTS: Piper, LOCAL. `voice_dir` is the directory that holds BOTH the
+  # .onnx and the .onnx.json; `voice` is the stem — resolved to
+  # <voice_dir>/<voice>.onnx + .onnx.json. No download ever runs.
+  # A RELATIVE voice_dir resolves against the app root (where run.sh,
+  # config/ and data/ live), not the CWD — the voice lives in models/
+  # (durable across data/ cleanups), one folder per voice.
+  provider: piper-local
+  voice_dir: models/piper/en_US-hfc_female-medium
+  voice: en_US-hfc_female-medium
+  # (pitfall 6) a warm voice: the model is loaded at server START and the
+  # process keeps it resident, so a first request never re-pays the load.
+  # false = cold: the voice loads on the FIRST answer instead (once, then
+  # resident) — a slower first spoken answer for a faster boot.
+  warm: true
+  length_scale: 1.0             # 1.0 = trained speed; <1 faster, >1 slower
+  noise_scale: 0.667
+  noise_w_scale: 0.8
+
+turn:
+  # Semantic endpointing (pitfall 2). "smart" = Pipecat Smart Turn v3
+  # (HTTP analyzer) scores end-of-turn probability on the audio; "http"
+  # is its alias. "silence" = the classic VAD+silence fallback — kept
+  # for offline runs and A/B, never the default.
+  endpointing: smart
+  # Smart Turn scores 0..1; commit the turn when confidence crosses this.
+  smart_turn_threshold: 0.5
+  # The VAD's own stop window: ms of silence before VAD reports "the
+  # user stopped speaking" and hands the audio to Smart Turn. Kept at
+  # pipecat's benchmark default (200 ms) on purpose — the shipped STT
+  # latency numbers assume it, and turn commits stay fast. The semantic
+  # judge above decides WHETHER the turn is complete; this only decides
+  # how quickly the judging starts.
+  vad_stop_ms: 200
+  # Any mode's backstop silence ms — the CEILING if no semantic signal
+  # (Smart Turn's silence timeout, and the floor gates' long-tail
+  # yardstick), never the per-turn trigger.
+  silence_ms: 700
+  # Pre-roll ms of audio kept BEFORE the endpoint fires, so the STT
+  # segment that finalizes includes the breath that preceded it.
+  pre_roll_ms: 150
+
+floor:
+  # (pitfall 3) Backchannels ("mm-hmm", "uh-huh", "right", "yeah") must
+  # NOT become turns: under this many characters AND no terminal
+  # punctuation, the utterance is acknowledged, not answered. 6 keeps
+  # every unambiguous token (mm-hmm, uh-huh) inside the guard.
+  backchannel_max_chars: 6
+  # (pitfall 3) The agent must also barge-in policy: how many ms of
+  # fresh user speech before a user barge-in is treated as REAL (the
+  # barge-in is resumed-then-committed); shorter blips release the floor
+  # back to the agent.
+  barge_in_min_ms: 180
+  # (pitfall 4) Barge-in PAUSES playout (reversible), it does not drop
+  # the synthesis: with resume enabled the same audio continues when the
+  # "interruption" evidence weakens (a false barge-in costs nothing),
+  # and only a COMMITTED turn cancels what is left of the response.
+  resume_on_false_barge_in: true
+  # (pitfall 4) ms of silence after a paused barge-in before the floor
+  # returns to the agent (the "it was just a cough" timer).
+  false_barge_in_release_ms: 1200
+
+metrics:
+  # (pitfall 5) The tail is the experience: track frame-gap percentiles,
+  # not averages. These are the quantiles kept per session and reported
+  # in the `metrics` event (p999 included on purpose).
+  frame_gap_quantiles: [0.50, 0.95, 0.99, 0.999]
+  # Also log each interruption's yield latency separately —
+  # interruption handling is where duplex systems differentiate.
+  interrupt_latency: true
+
+session:
+  # (pitfall 6/7) The pipeline (STT+LLM+TTS) is built at server start
+  # and kept warm — a mic click must never pay model loads or a six-RTT
+  # handshake. The browser keeps ONE WebSocket for the session; a second
+  # click of the mic re-attaches to the same warm pipeline.
+  # false = cold: only a doorbell listens at boot; the FIRST client to
+  # connect (the console's TTS link opens at page load) boots the whole
+  # stack — its connection closes and the console's quiet reconnect
+  # lands on the warm pipeline a few seconds later. A faster `lava fdx`
+  # boot, and no voice RAM at all until a browser actually shows up.
+  warm_pipeline: true
+  # (pitfall 7) after this many idle seconds the warm session drops the
+  # audio buffers (pipeline stays loaded); 0 = never idle out.
+  idle_timeout_s: 300
+  # WHO answers a committed user turn:
+  #   "chat"     — this pipeline only TRANSCRIBES (VAD + Smart Turn +
+  #                the floor gates); the console puts the transcript in
+  #                the chatbox and SENDS it as a chat message, and the
+  #                full agentic answer (tools, citations) comes back
+  #                over the chat's own socket, read aloud by the
+  #                browser's speechSynthesis. A barge-in replaces the
+  #                draft and the next committed turn sends after it.
+  #   "pipeline" — the classic duplex answer: this pipeline's own
+  #                Gemini chain + local Piper voice speak over the fdx
+  #                WebSocket (the console only shows transcripts).
+  answer: chat

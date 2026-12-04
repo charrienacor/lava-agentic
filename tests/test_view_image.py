@@ -27,11 +27,11 @@ import unittest.mock
 import zipfile
 from pathlib import Path
 
-from lava.agent import Agent
+from lava.agent import Agent, IMAGES_TOP, compose_answer, plan_tools
 from lava.config import PROMPT_KEYS, Config, load_prompts
 from lava.llm import LLMGateway, LLMUnavailable
 from lava.tools import build_registry
-from lava.tools.registry import ToolContext
+from lava.tools.registry import ToolContext, ToolResult
 from tests.fakes import FakeGateway
 from tests.fake_gemini import FakeGemini
 
@@ -335,6 +335,137 @@ class ExtractThenAnalyzeLoopTest(unittest.TestCase):
         # the eyes received the extracted bytes, not the container
         self.assertEqual(agent.gateway.saw[0], "what color is it?")
         self.assertEqual(agent.gateway.saw[1], [("image/png", PNG)])
+
+
+class OfflineVisionTest(unittest.TestCase):
+    """The rules path's half of the guide — the $0 assistant answers an
+    image ask honestly: the plan is extract→look (the extraction walks
+    a zip, no model involved), and when the look can't run (no vision
+    service) the answer says exactly what DID happen."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp.name) / "workspace"
+        self.ws.mkdir()
+        (self.ws / "red.png").write_bytes(PNG)
+        self.registry = build_registry()
+        self.ctx = ToolContext(workspace=self.ws)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _agent(self, gateway=None) -> Agent:
+        from lava.web.events import EventBus
+        return Agent(self.registry, EventBus(), None,
+                     workspace=self.ws, gateway=gateway)
+
+    def test_a_picture_ask_plans_extract_then_look(self):
+        make_zip(self.ws / "report.docx", "word/media/", {"red.png": PNG})
+        plan = plan_tools("what does the picture in report.docx show",
+                          self.ctx)
+        self.assertEqual(plan, [
+            ("read_file", {"path": "report.docx", "mode": "images"}),
+            ("view_image", {"path": IMAGES_TOP,
+                            "prompt": "what does the picture in "
+                                      "report.docx show"}),
+        ])
+
+    def test_an_image_file_ask_plans_the_look_directly(self):
+        plan = plan_tools("what does red.png show", self.ctx)
+        self.assertEqual(plan, [("view_image",
+                                 {"path": "red.png",
+                                  "prompt": "what does red.png show"})])
+
+    def test_a_delivery_ask_is_not_hijacked_into_a_look(self):
+        # "send me red.png" wants the file shipped, not viewed — the
+        # image row must not swallow it
+        plan = plan_tools("send me red.png", self.ctx)
+        self.assertFalse(any(name == "view_image" for name, _ in plan))
+
+    def test_an_image_url_ask_plans_the_url_look(self):
+        plan = plan_tools(
+            "what does this image show https://example.com/pic.png",
+            self.ctx)
+        self.assertEqual(
+            plan, [("view_image",
+                    {"url": "https://example.com/pic.png",
+                     "prompt": "what does this image show "
+                               "https://example.com/pic.png"})])
+
+    def test_images_top_resolves_to_the_first_extracted_image(self):
+        make_zip(self.ws / "report.docx", "word/media/",
+                 {"red.png": PNG, "chart.jpg": b"\xff\xd8\xff junk"})
+        extracted = self.registry.run(
+            "read_file", {"path": "report.docx", "mode": "images"},
+            self.ctx)
+        self.assertEqual(extracted.data["count"], 2)
+        resolved = Agent._resolve_placeholders(
+            "view_image", {"path": IMAGES_TOP},
+            {"read_file": extracted}, self.ctx)
+        self.assertEqual(resolved["path"], extracted.data["images"][0])
+
+    def test_images_top_is_none_when_nothing_came_out(self):
+        make_zip(self.ws / "empty.docx", "word/media/", {})
+        extracted = self.registry.run(
+            "read_file", {"path": "empty.docx", "mode": "images"},
+            self.ctx)
+        self.assertEqual(extracted.data["count"], 0)
+        resolved = Agent._resolve_placeholders(
+            "view_image", {"path": IMAGES_TOP},
+            {"read_file": extracted}, self.ctx)
+        self.assertIsNone(resolved)      # the look is skipped, not run
+
+    def test_the_offline_turn_extracts_and_says_it_cannot_look(self):
+        make_zip(self.ws / "report.docx", "word/media/", {"red.png": PNG})
+        agent = self._agent(gateway=None)
+        answer = agent.ask("what does the picture in report.docx show",
+                           "c1")
+        self.assertEqual(answer["planner"], "rules")
+        self.assertEqual(
+            [(t["name"], t["status"]) for t in answer["tools"]],
+            [("read_file", "done"), ("view_image", "error")])
+        # the honest degradation: what was pulled out, and why the look
+        # can't run — never a canned "no sources" answer
+        self.assertIn("pulled 1 image(s) out of report.docx",
+                      answer["text"])
+        self.assertIn("can't look at them", answer["text"])
+        self.assertIn("vision model is not configured", answer["text"])
+        self.assertEqual(answer["outcome"], "REFUSED")
+        # and the extraction really happened: the file is on disk
+        self.assertTrue((self.ws / "media" / "report" / "red.png")
+                        .exists())
+
+    def test_an_empty_extraction_is_the_answer(self):
+        make_zip(self.ws / "empty.docx", "word/media/", {})
+        agent = self._agent(gateway=None)
+        answer = agent.ask("what does the picture in empty.docx show",
+                           "c1")
+        self.assertEqual(
+            [(t["name"], t["status"]) for t in answer["tools"]],
+            [("read_file", "done")])     # the look was skipped
+        self.assertIn("empty.docx carries no embedded images",
+                      answer["text"])
+        self.assertEqual(answer["outcome"], "ANSWERED")
+
+    def test_a_missing_container_is_named(self):
+        agent = self._agent(gateway=None)
+        answer = agent.ask(
+            "what does the picture in gone.docx show", "c1")
+        self.assertIn("no such file: gone.docx", answer["text"])
+        self.assertEqual(answer["outcome"], "REFUSED")
+
+    def test_composer_answer_what_the_eyes_saw(self):
+        # the look that worked: the description IS the answer (the
+        # rules path with a live service — and the composer's contract
+        # either way)
+        view = ToolResult("view_image", True,
+                          {"source": "red.png", "mime": "image/png",
+                           "description": "A single red pixel on white."},
+                          "A single red pixel on white.")
+        answer = compose_answer("what does red.png show", self.ctx,
+                                None, object(), {"view_image": view})
+        self.assertEqual(answer["text"], "A single red pixel on white.")
+        self.assertEqual(answer["outcome"], "ANSWERED")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ and the agent's eyes (view_image — one image, one ask, the vision model
 chain; the extract→analyze pair with read_file's images mode).
 
 Path discipline: relative paths resolve inside the turn's workspace
-(the appliance's data dir), absolute paths pass through — bash is the
+(lava's data dir), absolute paths pass through — bash is the
 documented escape hatch, the file tools stay predictable. Nothing here
 deletes (that is bash's job, deliberately not duplicated).
 
@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from lava.config import load_prompts
+from lava.defaults import IMAGE_EXTS
 from lava.llm import LLMUnavailable
 from lava.tools import pdf as pdfmod
 from lava.tools import readers
@@ -231,8 +232,10 @@ def _read_images(p: Path, ctx: ToolContext, out_dir: str | None) -> ToolResult:
 # guide's own map: docx -> word/media/, pptx -> ppt/media/,
 # xlsx -> xl/media/
 _ZIP_MEDIA_DIRS = ("word/media/", "ppt/media/", "xl/media/")
-_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp",
-               ".tif", ".tiff", ".heic"}
+# The image vocabulary itself is the ONE shared list, lava.defaults
+# IMAGE_EXTS — the same list the agent's image-ask triage and its
+# filename regex are built on, so an image this extractor pulls and
+# one the agent notices in an ask can never be different things.
 
 
 def _zip_images(p: Path, dest: Path) -> list[Path]:
@@ -244,7 +247,7 @@ def _zip_images(p: Path, dest: Path) -> list[Path]:
         for name in zf.namelist():
             if not name.startswith(_ZIP_MEDIA_DIRS):
                 continue
-            if Path(name).suffix.lower() not in _IMAGE_EXTS:
+            if Path(name).suffix.lower() not in IMAGE_EXTS:
                 continue
             out = dest / Path(name).name
             out.write_bytes(zf.read(name))
@@ -344,7 +347,15 @@ def _run_view_image(args: dict, ctx: ToolContext) -> ToolResult:
 def _run_read_file(args: dict, ctx: ToolContext) -> ToolResult:
     p = _resolve_input(ctx, args["path"])
     if not p.exists():
-        return _no_file_result(ctx, "read_file", p, args["path"])
+        result = _no_file_result(ctx, "read_file", p, args["path"])
+        if args["mode"] == "images":
+            # the composer's vision branch recognizes an images-mode
+            # turn by this list — a failed extraction is its branch
+            # too (the container that wouldn't open is named, never a
+            # fallthrough into a corpus gap answer about a question
+            # no search could serve)
+            result.data["images"] = []
+        return result
     if p.is_dir():
         entries = sorted(x.name for x in p.iterdir())
         return ToolResult("read_file", True,

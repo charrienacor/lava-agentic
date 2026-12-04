@@ -1,15 +1,13 @@
-"""The web UI server: static files + one WebSocket + three small JSON
+"""The web UI server: static files + one WebSocket + a few small JSON
 endpoints, on the stdlib only.
 
 ``lava serve --web`` starts this server in a background thread. The
-The host device keeps ALL audio (mic in, speaker out); the browser is a
-remote control and mirror: it renders the conversation from ``EventBus``
-events, sends text questions (``ask``), confirms the duplex mode
-(``duplex``), uploads exam zips (``POST /upload``), triggers ingestion
-(``ingest``), deletes individual sources (``delete_source``), flushes a
-deleted chat's whole source footprint (``flush_chat``) and can
-interrupt the agent (``interrupt``), which is bridged to the agent's
-cancel event.
+browser is the console: it renders the conversation from ``EventBus``
+events, sends text questions (``ask``), uploads exam zips (``POST
+/upload``), triggers ingestion (``ingest``), deletes individual sources
+(``delete_source``), flushes a deleted chat's whole source footprint
+(``flush_chat``) and can interrupt the agent (``interrupt``), which is
+bridged to the agent's cancel event.
 
 Sources are chat-scoped: every message from the UI carries ``chat_id``
 and the endpoints take a ``chat`` query parameter, so each conversation
@@ -19,19 +17,22 @@ when the client removes a conversation. Messages without a ``chat_id``
 use the shared default scope (the CLI demo path).
 
 Why hand-rolled instead of aiohttp/FastAPI: the $0 budget and the
-offline story. LAVA already implements its own seams (Silero VAD, the
-NLMS echo canceller, the LLM gateway); the web UI needs one static
-page, one WebSocket and two JSON GETs, so the ~400 lines below replace
-a framework dependency that would have to be pinned, installed on the
-host, and audited on demo day. Static assets are first-party flat
-files plus ``vendor/`` — self-hosted third-party libraries (KaTeX,
-served from the local disk, never a CDN: the offline story holds).
+offline story. LAVA already implements its own seams (the LLM gateway,
+the search index); the web UI needs one static
+page, one WebSocket and three JSON GETs, so the ~400 lines below
+replace a framework dependency that would have to be pinned,
+installed on the host, and audited on demo day. Static assets are
+first-party flat files plus ``vendor/`` — self-hosted third-party
+libraries (KaTeX, served from the local disk, never a CDN: the
+offline story holds).
 
 What is implemented (RFC 6455 subset — everything a browser sends for
 small JSON messages):
 
 * HTTP/1.1 GET (``Connection: close``) for the static files, plus
-  ``GET /healthz``, ``GET /sources`` and streamed ``POST /upload``;
+  ``GET /healthz``, ``GET /sources``, ``GET /markup.json`` (the
+  chat's rich-text rules — config/markup.yaml as data for the page's
+  generic renderer) and streamed ``POST /upload``;
 * WebSocket handshake (``Sec-WebSocket-Accept`` = base64(SHA1(key + GUID)));
 * client frames are unmasked, server frames unmasked, text opcode only,
   ping/pong, close, continuation frames, 1 MiB payload cap;
@@ -53,8 +54,8 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from lava.defaults import GREETING
-from lava.utils import get_logger, split_sentences
+from lava.config import load_markup, load_prompts
+from lava.utils import get_logger
 from lava.web.auth import (
     AuthError,
     CLEAR_COOKIE,
@@ -79,8 +80,9 @@ _UPLOAD_EXTS = {
     ".pdf", ".docx", ".pptx", ".epub", ".html", ".htm",
     ".xlsx", ".xlsm", ".csv", ".md", ".txt", ".png", ".jpg", ".jpeg",
 }
-# questions come from the same trust boundary as the mic; 4 k chars is
-# far above anything spoken, and keeps the LLM prompt bounded
+# questions come from a browser's text box, same trust boundary as any
+# client input; 4 k chars is far above anything typed, and keeps the
+# LLM prompt bounded
 _MAX_QUESTION_CHARS = 4000
 # chat ids are client-generated session keys (lava.js newSession);
 # only a safe charset keeps them usable as corpus subdirectory names
@@ -274,19 +276,24 @@ class WebServer:
     when they are absent (that is what ``?demo=1``-style previews use).
 
     ``hello``      optional callable -> dict merged into the first WS event
-                   (duplex mode, llm description, stt model, corpus info...).
+                   (llm description, stt model, corpus info...).
     ``interrupt``  optional no-arg callable invoked when a browser sends
                    ``{"type": "interrupt"}`` (runs on the web thread; set a
-                   threading.Event, don't block).
-    ``ask``        optional callable ``ask(question) -> dict`` answering a
-                   typed question through the validated pipeline. Run on a
-                   worker thread so a slow LLM never blocks the web loop;
-                   the result is broadcast to every tab as an ``answer``
-                   event. If the callable raises ``AskBusyError`` the error
-                   event carries ``busy: true``.
-    ``set_duplex`` optional callable ``set_duplex(mode)`` validating the
-                   voice loop's turn-taking mode ("full"). Rejected
-                   modes produce an error event.
+                   threading.Event, don't block). Cuts the RUNNING turn;
+                   a Stop that beats the turn's start is the server's own
+                   handoff (see ``ask``).
+    ``ask``        optional callable ``ask(question, chat_id, cancel) -> dict``
+                   answering a typed question through the validated
+                   pipeline. Run on a worker thread so a slow LLM never
+                   blocks the web loop; the result is broadcast to every
+                   tab as an ``answer`` event. ``cancel`` is the turn's
+                   Stop event — created at dispatch, before the worker
+                   thread exists, so a Stop click can never race past it:
+                   the click sets this event, the turn adopts it, and a
+                   click that landed first leaves it already set (the
+                   turn should end before planning a single call). If the
+                   callable raises ``AskBusyError`` the error event
+                   carries ``busy: true``.
 ``ingest``     optional callable ``ingest(name, chat_id) -> dict`` that
                indexes an uploaded zip into that CHAT's corpus (sources
                are chat-scoped: each conversation owns its documents,
@@ -335,7 +342,6 @@ default scope, which keeps old clients and the CLI demo path working.
         hello=None,
         interrupt=None,
         ask=None,
-        set_duplex=None,
         ingest=None,
         delete_source=None,
         flush_chat=None,
@@ -343,8 +349,6 @@ default scope, which keeps old clients and the CLI demo path working.
         upload_dir: Path | None = None,
         static_dir: Path | None = None,
         file_offers=None,
-        tts_synth=None,
-        duplex=None,
         auth: GoogleAuth | None = None,
     ) -> None:
         self.bus = bus
@@ -353,7 +357,6 @@ default scope, which keeps old clients and the CLI demo path working.
         self.hello = hello
         self.interrupt = interrupt
         self.ask = ask
-        self.set_duplex = set_duplex
         self.ingest = ingest
         self.delete_source = delete_source
         self.flush_chat = flush_chat
@@ -361,15 +364,6 @@ default scope, which keeps old clients and the CLI demo path working.
         self.upload_dir = Path(upload_dir) if upload_dir else None
         self.static_dir = Path(static_dir) if static_dir else Path(__file__).parent / "static"
         self.file_offers = file_offers
-        # per-sentence synth(text) -> wav bytes (Piper, wired by the CLI
-        # when the binary + voice pair exist) — None means the browser
-        # speaks with its own system voice (GET /tts answers 503)
-        self.tts_synth = tts_synth
-        # lava.web.duplex.DuplexServer | None — the browser's streaming
-        # full-duplex (mic PCM in over binary WS frames, streaming ASR
-        # events + TTS chunks back). None / unavailable: the browser
-        # keeps its Web Speech duplex, nothing changes for it.
-        self.duplex = duplex
         self.auth = auth
         self.log = get_logger("lava.web")
         self._thread: threading.Thread | None = None
@@ -380,9 +374,21 @@ default scope, which keeps old clients and the CLI demo path working.
         # serialises long jobs (ask / ingest): one at a time, on purpose —
         # small boards have little RAM and one pipeline resident
         self._jobs: dict[str, asyncio.Queue] = {}
+        # each in-flight ask job's Stop event, created at DISPATCH (on
+        # the web thread, the moment the ask message is read — strictly
+        # before any interrupt for that turn can be processed, because
+        # the WS reads its messages in order). The event is the turn's
+        # own cancel: ``_run_ask`` hands it to the agent, so a Stop
+        # click that beat the turn's start (the worker thread still
+        # crossing the executor handoff) sets the very object the turn
+        # will adopt — already set, cut before its first plan. Popped
+        # when the job ends, so a late click can never poison a later
+        # turn (setting a finished job's event is harmless: no one
+        # reads it again).
+        self._ask_cancels: dict[str, threading.Event] = {}
 
     # ------------------------------------------------------------------ #
-    # lifecycle (called from the main / voice-loop thread)                #
+    # lifecycle (called from the main thread)                             #
     # ------------------------------------------------------------------ #
 
     def start(self, timeout: float = 5.0) -> int:
@@ -469,10 +475,13 @@ default scope, which keeps old clients and the CLI demo path working.
                         pass  # browser dropped / mid-frame disconnect
                     except Exception as exc:
                         self.log.debug("ws session error: %s", exc)
+            elif path == "/favicon.ico":
+                # browsers ask for /favicon.ico even when the page
+                # declares an icon link: 302 to the lava logo so the
+                # default request resolves to the mark too
+                await self._redirect(writer, "/lava-logo-orange.svg")
             elif path == "/healthz":
                 await self._respond(writer, 200, b'{"ok": true}', "application/json")
-            elif path == "/tts" and method == "GET":
-                await self._tts_wav(writer, split)
             elif path == "/sources":
                 q = urllib.parse.parse_qs(split.query)
                 chat = (q.get("chat") or [None])[0]
@@ -483,6 +492,26 @@ default scope, which keeps old clients and the CLI demo path working.
                     return
                 body = await self._sources_json(chat)
                 await self._respond(writer, 200, body, "application/json")
+            elif path == "/markup.json":
+                # the chat's rich-text rules: config/markup.yaml, served
+                # as data for the page's generic renderer (the engine
+                # in static/markup.js knows NO rule of its own). Read
+                # through the same mtime-cached loader the app uses, so
+                # editing the yaml takes effect on the next page load —
+                # and an absent file serves {"rules": []}: the page then
+                # renders plain text, honestly, not an error
+                try:
+                    markup = load_markup()
+                except RuntimeError as exc:
+                    # a present-but-malformed markup.yaml: the page's
+                    # console sees the reason; the chat itself stays up
+                    # (emphasis is cosmetic, the turn is not)
+                    self.log.warning("markup rules unavailable (%s)", exc)
+                    markup = {"rules": []}
+                body = json.dumps(markup, separators=(",", ":")
+                                  ).encode("utf-8")
+                await self._respond(writer, 200, body,
+                                    "application/json")
             elif path.startswith("/files/"):
                 # send_file's download cards: token -> offered file (see
                 # lava.offers — tokens, never paths, so the static
@@ -864,66 +893,6 @@ default scope, which keeps old clients and the CLI demo path working.
                          ensure_ascii=False).encode("utf-8")
         await self._respond(writer, 200, msg, "application/json")
 
-    async def _tts_wav(self, writer, split) -> None:
-        """GET /tts?text=... -> WAV bytes from the server's Piper voice.
-
-        The browser prefers this over its own speechSynthesis: system
-        voices are the robotic ones people complain about, and the
-        server's neural voice is the same one the Pi speaks with. Fails
-        with 503 (the browser falls back to the system voice) when no
-        synth is wired or Piper is unavailable.
-
-        The WHOLE text is spoken — no length cap. Piper is invoked per
-        sentence and the resulting WAVs are concatenated into one stream
-        (see utils.concat_wav), so an answer of any length is read out
-        completely.
-        """
-        synth = getattr(self, "tts_synth", None)
-        if not callable(synth):
-            await self._respond(writer, 503, b'{"error": "no tts on this host"}',
-                                "application/json")
-            return
-        q = urllib.parse.parse_qs(split.query)
-        # spoken, not read: citation markers and bracket noise stay out
-        text = re.sub(r"\s*\[\d+\]", "",
-                      (q.get("text") or [""])[0]).strip()
-        if not text:
-            await self._respond(writer, 400, b'{"error": "text required"}',
-                                "application/json")
-            return
-        try:
-            # piper is a subprocess (~1 s per sentence): never block the
-            # web loop on it
-            wavs = await asyncio.to_thread(self._synth_all, synth, text)
-        except Exception as exc:
-            self.log.warning("tts synth failed: %s", exc)
-            wavs = None
-        if not wavs:
-            await self._respond(writer, 503, b'{"error": "tts unavailable"}',
-                                "application/json")
-            return
-        await self._respond(writer, 200, wavs, "audio/wav")
-
-    @staticmethod
-    def _synth_all(synth, text: str) -> bytes:
-        """Synthesize every sentence, concatenate the WAVs.
-
-        Runs in a worker thread (piper is a subprocess). One sentence
-        failing to synthesize must not clip the rest: the failed one is
-        skipped and the answer continues — partial is better than
-        truncated. Returns None only when NOTHING could be synthesized.
-        """
-        from lava.utils import concat_wav
-        parts = []
-        for sentence in split_sentences(text):
-            try:
-                wav = synth(sentence)
-            except Exception:   # one bad sentence skips, not clips
-                continue
-            if wav:
-                parts.append(wav)
-        return concat_wav(parts) if parts else None
-
     # ------------------------------------------------------------------ #
     # WebSocket side                                                       #
     # ------------------------------------------------------------------ #
@@ -942,37 +911,28 @@ default scope, which keeps old clients and the CLI demo path working.
         await writer.drain()
 
         out: asyncio.Queue = asyncio.Queue()
-        hello = {"type": "hello", "greeting": GREETING}
+        # the greeting is prompts.yaml's (``greeting``), like every
+        # other sentence the user or the model reads — read per connect
+        # (mtime-cached, so an edit to the file reaches the next tab
+        # without a restart)
+        hello = {"type": "hello", "greeting": load_prompts()["greeting"]}
         if callable(self.hello):
             extra = self.hello() or {}
             if isinstance(extra, dict):
                 hello.update(extra)
-        # the streaming-duplex announcement comes AFTER the callback
-        # merge — it is the SERVER's capability, and the mic button picks
-        # its engine by it (server streaming when offered, Web Speech
-        # otherwise); no hello extra may shadow it
-        if self.duplex is not None and self.duplex.available:
-            hello["duplex"] = "server"
         await send_text(writer, json.dumps(hello, ensure_ascii=False))
         for event in self.bus.recent():  # late joiner catch-up
             await send_text(writer, json.dumps(event, ensure_ascii=False))
         self._clients.add(out)
 
-        # this connection's duplex session (created on duplex_start):
-        # the state machine the mic's binary frames feed
-        conn = {"session": None}
         sender = asyncio.create_task(self._ws_sender(writer, out))
-        inbound = asyncio.create_task(self._ws_reader(reader, writer, out,
-                                                      conn))
+        inbound = asyncio.create_task(self._ws_reader(reader, writer, out))
         try:
             await asyncio.wait({sender, inbound}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             sender.cancel()
             inbound.cancel()
             self._clients.discard(out)
-            if conn["session"] is not None:   # the connection dies with
-                conn["session"].stop()        # its turn and its TTS stream
-                conn["session"] = None
             try:
                 await send_frame(writer, 0x8, b"")  # best-effort close frame
             except Exception:
@@ -985,15 +945,9 @@ default scope, which keeps old clients and the CLI demo path working.
     async def _ws_sender(self, writer, out: asyncio.Queue) -> None:
         while True:
             event = await out.get()
-            if isinstance(event, (bytes, bytearray)):
-                # a TTS audio chunk (a duplex session's tts_chunk event
-                # said a seq; the bytes right after it are that chunk)
-                await send_frame(writer, 0x2, bytes(event))
-            else:
-                await send_text(writer, json.dumps(event, ensure_ascii=False))
+            await send_text(writer, json.dumps(event, ensure_ascii=False))
 
-    async def _ws_reader(self, reader, writer, out: asyncio.Queue,
-                         conn: dict) -> None:
+    async def _ws_reader(self, reader, writer, out: asyncio.Queue) -> None:
         buf = bytearray()
         msg_opcode: int | None = None
         while True:
@@ -1017,18 +971,13 @@ default scope, which keeps old clients and the CLI demo path working.
                 continue
             if fin and msg_opcode is not None:
                 if msg_opcode == 0x1:
-                    self._on_text(bytes(buf).decode("utf-8", "replace"),
-                                  out, conn)
-                elif msg_opcode == 0x2:
-                    # mic PCM (16 kHz mono 16-bit): the duplex session's
-                    # audio in. VAD/endpointing is CPU-bound — off the web
-                    # loop, but ORDERED (audio windows may never race)
-                    session = conn["session"]
-                    if session is not None:
-                        await asyncio.to_thread(session.feed, bytes(buf))
+                    self._on_text(bytes(buf).decode("utf-8", "replace"), out)
+                # binary frames have no consumer in this build (the
+                # console speaks text only): they are read and dropped,
+                # never fed to anything
                 msg_opcode, buf = None, bytearray()
 
-    def _on_text(self, text: str, out: asyncio.Queue, conn: dict) -> None:
+    def _on_text(self, text: str, out: asyncio.Queue) -> None:
         try:
             msg = json.loads(text)
         except ValueError:
@@ -1048,20 +997,15 @@ default scope, which keeps old clients and the CLI demo path working.
                 self.interrupt()
             except Exception as exc:
                 self.log.warning("interrupt handler failed: %s", exc)
-            # the streaming duplex session's TTS stream stops with the
-            # turn it was speaking (the client already cut its playback)
-            if conn["session"] is not None:
-                conn["session"].stop_tts()
-        elif kind == "duplex_start":
-            # the browser wants the SERVER's streaming full duplex (mic
-            # PCM over binary frames, streaming ASR back). No stack on
-            # this host -> an explicit event, and the browser falls back
-            # to its own Web Speech duplex; nothing here runs.
-            self._duplex_start(msg, out, conn)
-        elif kind == "duplex_stop":
-            if conn["session"] is not None:
-                conn["session"].stop()
-                conn["session"] = None
+            # the Stop must land even when the turn has not STARTED:
+            # the ask may still be crossing the executor handoff (the
+            # agent's own event does not exist yet, and the bridge
+            # above found nothing to set). Set the event born at
+            # dispatch — the one the turn will adopt — so the click
+            # cuts the turn the moment it begins. Idempotent when the
+            # turn is already live: it IS that turn's event.
+            for event in list(self._ask_cancels.values()):
+                event.set()
         elif kind == "ask":
             if not callable(self.ask):
                 out.put_nowait({"type": "error",
@@ -1078,22 +1022,13 @@ default scope, which keeps old clients and the CLI demo path working.
                 return
             q: asyncio.Queue = asyncio.Queue(maxsize=1)
             self._jobs[tag] = q
+            # the turn's Stop event, born HERE — before the worker
+            # thread exists — so an interrupt arriving while the ask
+            # still sits in the executor queue finds something to set
+            cancel = threading.Event()
+            self._ask_cancels[tag] = cancel
             asyncio.get_running_loop().run_in_executor(
-                None, self._run_ask, tag, question, chat)
-        elif kind == "duplex":
-            if not callable(self.set_duplex):
-                out.put_nowait({"type": "error",
-                                "message": "duplex switching is disabled",
-                                "duplex": True})
-            else:
-                mode = str(msg.get("mode", ""))
-                try:
-                    self.set_duplex(mode)
-                    self.bus.publish({"type": "duplex", "mode": mode})
-                except ValueError as exc:
-                    out.put_nowait({"type": "error", "message": str(exc), "duplex": True})
-                except Exception as exc:
-                    self.log.warning("duplex handler failed: %s", exc)
+                None, self._run_ask, tag, question, chat, cancel)
         elif kind == "ingest":
             if not callable(self.ingest):
                 out.put_nowait({"type": "error",
@@ -1158,38 +1093,20 @@ default scope, which keeps old clients and the CLI demo path working.
     def _finish_job(self, tag: str) -> None:
         self._jobs.pop(tag, None)
 
-    def _duplex_start(self, msg: dict, out: asyncio.Queue, conn: dict) -> None:
-        """duplex_start: this connection's streaming duplex session (mic
-        PCM in over binary frames, streaming ASR + TTS chunks back), or an
-        explicit unavailable event so the browser falls back to its own
-        Web Speech duplex — never a silent dead mic."""
-        if self.duplex is None or not self.duplex.available:
-            out.put_nowait({"type": "duplex_unavailable",
-                            "reason": "no voice stack on this host "
-                                      "(Silero VAD / cloud ASR key)"})
-            return
-        if conn["session"] is not None:
-            return                # one session per socket, already streaming
-        chat = _valid_chat_id(msg)
-        if chat is False:
-            out.put_nowait({"type": "error", "message": "invalid chat id"})
-            return
-        session = self.duplex.session(out, asyncio.get_running_loop(), chat)
-        if session is None:            # the probe says no: say so, cleanly
-            out.put_nowait({"type": "duplex_unavailable",
-                            "reason": "the voice stack is unavailable"})
-            return
-        conn["session"] = session
-        session.start()
-        self.log.info("duplex session started (chat %s)", chat)
-
-    def _run_ask(self, tag: str, question: str, chat: str | None) -> None:
-        """Worker thread: one typed question through the validated pipeline."""
+    def _run_ask(self, tag: str, question: str, chat: str | None,
+                 cancel: threading.Event) -> None:
+        """Worker thread: one typed question through the validated
+        pipeline. ``cancel`` is the Stop event the web thread made at
+        dispatch — handed to the ask so the turn and the Stop button
+        share ONE event from before the turn exists (a click that beat
+        the handoff left it already set, and the turn ends before it
+        plans a single call)."""
         try:
-            self.bus.publish({"type": "user", "text": question, "via": "chat",
+            self.bus.publish({"type": "user", "text": question,
                               "chat_id": chat})
             self.bus.publish({"type": "state", "state": "thinking"})
-            result = self.ask(question, chat) if chat else self.ask(question)
+            result = (self.ask(question, chat, cancel=cancel) if chat
+                      else self.ask(question, cancel=cancel))
             if isinstance(result, dict):
                 result.setdefault("chat_id", chat)
             self.bus.publish(result)
@@ -1200,6 +1117,7 @@ default scope, which keeps old clients and the CLI demo path working.
             self.log.warning("ask failed: %s", exc)
             self.bus.publish({"type": "error", "message": f"ask failed: {exc}", "ask": True})
         finally:
+            self._ask_cancels.pop(tag, None)
             self._finish_job(tag)
 
     def _run_ingest(self, tag: str, name: str, chat: str | None) -> None:

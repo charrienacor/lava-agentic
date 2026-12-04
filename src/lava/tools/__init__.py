@@ -1,4 +1,4 @@
-"""lava.tools — the agent's toolkit (see tools-plan.txt).
+"""lava.tools — the agent's toolkit.
 
 Six groups, twenty-one tools, one registry:
 

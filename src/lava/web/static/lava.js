@@ -1,10 +1,9 @@
 /* lava chat console — one WebSocket, no build step.
  *
  * Layout: sidebar (chat sessions) + main column (greeting, conversation
- * log, composer pill). The host device keeps the voice loop's mic and
- * speaker; this page mirrors the conversation, sends text questions
- * (WS "ask"), uploads sources (POST /upload + WS "ingest") and can
- * interrupt the agent.
+ * log, composer pill). This page IS the app: it carries the
+ * conversation, sends text questions (WS "ask"), uploads sources
+ * (POST /upload + WS "ingest") and can interrupt the agent.
  *
  * New in this build:
  *  - chat sessions ("New Chat" + sidebar switching, localStorage);
@@ -38,60 +37,37 @@
  *    compression) because a single ingest replaces the corpus; a
  *    whole ZIP archive uploads as-is; window-level drag & drop feeds
  *    the same path;
- *  - duplex voice input in the browser, Full-Duplex only, on the
- *    fullduplex three-state button: IDLE shows a bare outline mic;
- *    clicking it starts full-duplex recognition directly (no mode
- *    popover, no panel) and the button fills orange with a live
- *    seven-bar waveform; clicking it again switches the glyph back
- *    to the bare mic ON THE CLICK — Full-Duplex mode is off, whatever
- *    the engines report afterwards; while LAVA speaks the waveform
- *    STAYS (still listening — a barge-in is the point) and only the
- *    tooltip names the state. The mic stays hot; the live ASR
- *    transcript is typed into the chatbox as it is recognized, and
- *    every finalized utterance is sent as it finalizes. A phrase
- *    spoken while LAVA is answering barge-ins: the interrupting
- *    speech becomes the next question. Web Speech API only — no
- *    audio leaves the page except as transcribed text;
- *  - the full-duplex chatbox is a live mirror, not a stacking draft:
- *    a finalized utterance is cleared from the chatbox the moment it
- *    is sent, and a barge-in clears it too — the next phrase starts
- *    from a clean slate (the clear only removes recognized text: a
- *    draft the USER typed survives it, and the not-sent "still
- *    answering" case keeps its text for a manual send);
- *  - mic chirps: switching voice input on plays a short rising
- *    two-tone, switching it off a falling one (Web Audio synthesis,
- *    no assets, no network) — activation and deactivation sound
- *    distinctly different, like a broadcast console's on-air light;
+ *  - the mic button is gone with the voice stack: the composer is
+ *    typed input only — nothing is captured in the browser, no audio
+ *    leaves the page;
  *  - log/panel polish: the sources panel header carries no + of its
- *    own (the chatbox's + is the single entry to add files), spoken
- *    prompts render like typed ones (a bare transcript, no voice
- *    tag), and switching voice on prints no announcement line — the
- *    orange mic button and its chirp already say it;
- *  - one Stop for everything: a sent message — typed, spoken into the
- *    browser's mic, or spoken to the host's mic (the "user" event) —
- *    turns Send into Stop, and Stop stays up through the answer being
- *    read aloud. Clicking it halts all ongoing processes at once: the
- *    queued barge-in is dropped, the browser's audio playback and
- *    speech synthesis fall silent on the click, the WS interrupt cuts
- *    the server's answer generation and the host agent's TTS, and the
- *    busy state clears immediately (no round-trip wait). A stopped
- *    turn's late answer renders in the log but never speaks, and a
- *    Stop click never re-submits the chatbox draft;
- *  - the full-duplex mic is deaf to the console's own voice: an echo
- *    gate drops every ASR result while the browser speaks — and for
- *    a short tail after the voice ends (recognizers finalize the
- *    echo's last utterance a beat late) — so lava never hears its own
- *    answers and never resubmits them as questions. The Web Speech
- *    API offers no acoustic echo cancellation against
- *    speechSynthesis; interrupting a spoken answer is the Stop
- *    button's (or the chatbox's) job, and generating turns keep the
- *    mic hot for real barge-ins;
+ *    own (the chatbox's + is the single entry to add files);
+ *  - one Stop for everything: a sent message turns Send into Stop, and
+ *    Stop stays up through the answer being read aloud. Clicking it
+ *    halts all ongoing processes at once: the browser's speech
+ *    synthesis falls silent on the click, the WS interrupt cuts the
+ *    server's answer generation, and the busy state clears immediately
+ *    (no round-trip wait). A stopped turn's late answer renders in the
+ *    log but never speaks, and a Stop click never re-submits the
+ *    chatbox draft;
  *  - formulas render as math, not as raw LaTeX: the server rewrites a
  *    model's $...$ / $$...$$ pairs to \( ... \) / \[ ... \] segments
  *    (a currency "$5 to $10" never matches), and KaTeX typesets them
  *    in the bubble (vendored locally under vendor/katex — no CDN, the
  *    offline story holds). The demo answer carries one formula so the
  *    rendering is exercisable with ?demo=1 alone;
+ *  - emphasis renders from DATA: the answer's **bold**, *italic*,
+ *    `code`, ~~strike~~, ==highlight== and fenced blocks are RULES in
+ *    config/markup.yaml, fetched at /markup.json and rendered by the
+ *    generic engine in markup.js — which knows no rule of its own, so
+ *    a new delimiter is a yaml edit, not a code change. The bubble's
+ *    text is HTML-escaped FIRST and the engine only wraps validated
+ *    tags around it, so a rule can never inject markup; no rules
+ *    served (or the fetch fails) and the bubble renders plain text,
+ *    the same honest look as before. Rules land right after the
+ *    synchronous first paint (the fetch is a local GET) and the log
+ *    re-renders once, then draws with them ever after; math and [n]
+ *    citation links compose with them in the same pass order.
  *  - web answers open with the fact, no announcement: the dated
  *    web-search label is gone (what matters is that the results are
  *    current — the freshness machinery stays server-side), and the
@@ -108,7 +84,7 @@
  *    article reporting it was published.
  *
  * ?demo=1 previews everything without a server. No canvas, no rAF
- * loops; the waveform bars animate with CSS transforms only.
+ * loops.
  */
 
 "use strict";
@@ -135,10 +111,6 @@
 
   const LS_CHATS = "lava.chats.v2";
   const LS_ACTIVE = "lava.active.v2";
-  // v5: the mode selector is gone — the mic button is a full-duplex
-  // toggle now. The key stays (nothing reads it anymore) so a browser
-  // with an old stored choice doesn't resurrect the removed UI.
-  const LS_VOICE = "lava.voice.v5";
 
   function newSession(title) {
     return {
@@ -289,6 +261,54 @@
     } catch (e) { /* math must never break a message */ }
   }
 
+  /* ------------------------------------------------------------------ */
+  /* rich text: the rules are DATA, the engine is generic              */
+  /* ------------------------------------------------------------------ */
+
+  /* markup.js is the ENGINE (it knows no rule of its own); the RULES
+     come from /markup.json, which is config/markup.yaml as the server
+     loads it. Until the fetch lands there are no rules and this is
+     the identity function — plain text, exactly the old look, which
+     is also what a missing markup.yaml or a failed fetch degrades
+     to. Rules arrive milliseconds after the first paint (a local
+     GET); the log then re-renders once with them and every later
+     message draws through them. */
+  let markupRules = [];
+
+  function applyMarkup(escaped) {
+    if (!markupRules.length || !window.LavaMarkup) return escaped;
+    try {
+      return window.LavaMarkup.render(escaped, markupRules);
+    } catch (e) {
+      return escaped;      /* emphasis must never break a message */
+    }
+  }
+
+  async function loadMarkupRules() {
+    try {
+      const r = await fetch("markup.json");
+      if (!r.ok) throw new Error(String(r.status));
+      const data = await r.json();
+      const rules = data && Array.isArray(data.rules) ? data.rules : [];
+      if (!rules.length || !window.LavaMarkup) return;
+      const css = window.LavaMarkup.stylesheet(rules);
+      if (css) {
+        const style = document.createElement("style");
+        style.id = "lava-markup";
+        (document.head || document.documentElement).appendChild(style);
+        style.textContent = css;
+      }
+      markupRules = rules;
+      /* the boot already rendered synchronously; draw the log again,
+         now that emphasis exists. Mid-turn is left alone (the live
+         turn's nodes redraw when the rules were there already, and a
+         redraw mid-stream would drop the typing indicator). */
+      if (!askBusy) renderSession();
+    } catch (e) {
+      console.warn("lava: markup rules unavailable — plain text", e);
+    }
+  }
+
   function messageNode(m) {
     if (m.role === "sys") return el("p", "sys-line", m.text);
     /* send_file's download card: a file the agent shipped to THIS
@@ -316,8 +336,11 @@
     }
     const wrap = el("div", "msg " + (m.role === "you" ? "you" : "lava"));
     const bubble = el("div", "bubble");
-    bubble.innerHTML = escapeHtml(m.text).replace(/\[(\d+)\]/g,
-      '<span class="cite">[$1]</span>');
+    /* escape FIRST (a rule can only wrap, never inject), then the
+       markup rules, then [n] citation links, then KaTeX — each pass
+       composes with the last */
+    bubble.innerHTML = applyMarkup(escapeHtml(m.text)).replace(
+      /\[(\d+)\]/g, '<span class="cite">[$1]</span>');
     renderMath(bubble);
     wrap.appendChild(bubble);
 
@@ -350,8 +373,8 @@
 
   function addMsg(role, text, meta) {
     const s = activeSession();
-    /* consecutive identical system lines collapse (e.g. repeated mic
-       errors) — one notice is enough */
+    /* consecutive identical system lines collapse (e.g. a repeated
+       upload error) — one notice is enough */
     const last = s.messages[s.messages.length - 1];
     if (role === "sys" && last && last.role === "sys" && last.text === text) {
       return;
@@ -424,8 +447,7 @@
   /* the agentic loop's live narration — "Checking the indexed
      documents for the revenue figures." One quiet line above the typing
      dots, updated in place per event, cleared when the answer (or the
-     interrupt) lands. The duplex voice session speaks the same line
-     while the turn runs; this is its written twin. */
+     interrupt) lands. */
   function ensureProgressLine() {
     let line = $("progress-line");
     if (!line) {
@@ -840,24 +862,180 @@
 
   let askBusy = false;      // a turn is generating (typed or spoken)
   let speaking = false;     // the browser is reading an answer aloud
-  /* ECHO GATE — full duplex must not listen to itself. The console's
-     TTS plays through the speakers into the same room the mic listens
-     to, and the Web Speech API has no acoustic echo cancellation
-     against speechSynthesis: unguarded, the recognizer transcribes
-     LAVA'S OWN ANSWER and submits it as the next question — a feedback
-     loop. While the console speaks (and through a short tail after the
-     voice ends: recognizers finalize the echo's last utterance a beat
-     after the audio stops) every ASR result is an echo and is dropped.
-     Interrupting a spoken answer is the Stop button's (or the chatbox's)
-     job; the mic comes back the moment the voice — plus its tail —
-     ends. Generating turns keep the mic hot for real barge-ins: the
-     gate only covers speech. */
-  const ECHO_TAIL_MS = 800;   // recognizer tail after the voice stops
-  let echoTailUntil = 0;      // speech just ended: the tail is echo too
 
   const sendBtn = $("send");
   const input = $("input");
   const composer = $("composer");
+  const micBtn = $("mic-btn");
+
+  /* ------------------------------------------------------------------ */
+  /* full duplex: the mic button's two faces                             */
+  /* ------------------------------------------------------------------ */
+
+  /* Full Duplex mode, end to end: one click starts the voice pipeline
+     (the mic glyph becomes the send button's own circle carrying the
+     animated waveform — fdx.js's FDX engine owns the mic + the fdx
+     WebSocket), the next click stops everything. The engine comes from
+     fdx.js (loaded before this file); the fdx server's URL comes from
+     the server config (window.LAVA_FDX_URL, injected by the hello
+     payload), with the same-origin fallback for dev. A failed start
+     (no mic permission, server down) leaves the button untouched —
+     the mode is on only when the full chain is live. */
+  let fdxOn = false;
+  let fdxBusy = false;      // a start/stop is in flight: clicks ignored
+
+  function fdxWsURL() {
+    if (typeof window.LAVA_FDX_URL === "string" && window.LAVA_FDX_URL)
+      return window.LAVA_FDX_URL;
+    /* same-origin guess for dev (`lava serve --web` and `lava fdx` on
+       one host): the fdx server's default port from fdx.yaml is 8755 */
+    if (/^https?:$/.test(location.protocol))
+      return (location.protocol === "https:" ? "wss://" : "ws://") +
+             location.hostname + ":8755";
+    return null;
+  }
+
+  function setFullDuplex(on) {
+    fdxOn = on;
+    app.classList.toggle("fdx-on", on);
+    micBtn.setAttribute("aria-pressed", String(on));
+    micBtn.setAttribute("aria-label",
+      on ? "Stop full duplex mode" : "Start full duplex mode");
+  }
+
+  micBtn.addEventListener("click", async () => {
+    if (fdxBusy) return;
+    fdxBusy = true;
+    try {
+      if (!fdxOn) {
+        const url = fdxWsURL();
+        const ok = url ? await window.FDX.start(url) : false;
+        if (ok) setFullDuplex(true);       // only when the chain is live
+      } else {
+        /* mic OFF stops the CAPTURE only — the fdx.js voice link (the
+           Piper line the answers ride) stays up */
+        if (window.FDX.stopMic) window.FDX.stopMic();
+        else window.FDX.stop();
+        setFullDuplex(false);
+      }
+    } finally {
+      fdxBusy = false;
+    }
+  });
+
+  /* the console's voice, always on: a TTS-only fdx link opens at page
+     load (no mic, no capture, no permissions — fdx.js just plays what
+     the server's local Piper sends back), so every answer is read by
+     the Piper voice whether or not the mic is on. The mic button joins
+     its capture to this same link; the browser's system voice is only
+     the fallback for when the fdx server is unreachable. */
+  if (!DEMO) {
+    const bootURL = fdxWsURL();
+    if (bootURL && window.FDX.startTTS) window.FDX.startTTS(bootURL);
+  }
+  window.FDX.onDown(() => {
+    if (fdxOn) setFullDuplex(false);   // the link died: the mode is off
+  });
+  /* the voice link's health, visible at last: healthy is SILENT (no
+     "listening" text — that line stays hidden until there is something
+     to say), a down or busy link says so and stays there until it
+     recovers. 1013 = the server's single slot is held by another
+     client — in practice another open lava tab. */
+  window.FDX.onLink((state, code) => {
+    if (state === "up") report("");
+    else if (state === "busy" || code === 1013)
+      report("voice server busy — close other lava tabs");
+    else if (state === "down") report("voice link down — retrying…");
+    else if (state === "retrying") report("voice link down — retrying…");
+  });
+
+  /* the voice status line's WRITER — the one function every voice
+     path reports through (link health, transcript narration, errors).
+     It was MISSING from this file: every call site (a committed voice
+     turn's cleanup above all) died on a ReferenceError that fdx.js's
+     event try/catch swallowed — the server transcribed, the console
+     never sent. Defined before its users; fdx.js's onStatus hands
+     here too. */
+  const report = (text) => {
+    fdxLine.hidden = !text;
+    fdxLine.textContent = text || "";
+  };
+
+  /* the engine's status line: live transcripts while the mode runs,
+     shown under the composer (built once, hidden unless in use) */
+  const fdxLine = document.createElement("div");
+  fdxLine.className = "fdx-line";
+  fdxLine.id = "fdx-line";
+  fdxLine.hidden = true;
+  document.querySelector(".dock").appendChild(fdxLine);
+  window.FDX.onStatus(report);
+
+  /* Voice turns land in the CHAT (session.answer: chat): the server
+     announces who answers (the fdx-mode event, on connect) — "chat"
+     means this pipeline only transcribes, and the console owns the
+     turn: the partials type into the composer live, and a committed
+     turn (final) SENDS as a chat message whose full agentic answer
+     comes back over the chat socket, read aloud by the server's
+     local Piper (the browser voice is only the fallback).
+     "pipeline" keeps the classic behavior: the pipeline's own
+     Gemini→Piper voice answers over the fdx socket, the status line
+     narrates, nothing is auto-sent. */
+  let fdxAnswer = "pipeline";
+
+  window.FDX.onMode((a) => { fdxAnswer = a; });
+
+  /* the transcript goes STRAIGHT to the conversation: a committed turn
+     is a message, sent the moment it is recognized (preempting a turn
+     still generating). Partials type into the CHATBOX live — you watch
+     yourself being transcribed, and the words only BECOME a message
+     when the turn commits. A draft typed by hand is never clobbered:
+     the voice takes the box only when it is empty or already carrying
+     the dictation. */
+  let voiceOwnsDraft = false;
+  input.addEventListener("input", () => { voiceOwnsDraft = false; });
+  window.FDX.onTranscript((text, isFinal) => {
+    if (!fdxOn || fdxAnswer !== "chat") return;
+    if (isFinal) {
+      report("");
+      if (askBusy) stopGenerating();   // a committed turn is a barge-in:
+                                       // the in-flight answer yields NOW
+      stopBrowserSpeech();             // ...and the spoken answer cuts off
+      const q = (text || "").trim();
+      if (voiceOwnsDraft) input.value = "";   // the draft WAS the dictation
+      voiceOwnsDraft = false;
+      submitQuestion(q);               // sent, like any typed prompt
+    } else if (voiceOwnsDraft || !input.value.trim()) {
+      voiceOwnsDraft = true;
+      input.value = text || "";        // live transcription, in the box
+    }
+  });
+
+  /* the user started a fresh utterance while an answer is being read
+     aloud: barge-in — the reader falls silent at once (the new
+     prompt's partials are already taking over the chatbox) */
+  window.FDX.onUserSpeech(() => {
+    if (!fdxOn || fdxAnswer !== "chat") return;
+    if (speaking) stopBrowserSpeech();
+  });
+
+  /* the server's Piper reading started/ended: the Send button mirrors
+     it (Stop silences the reading), whatever the mic is doing — the
+     reading can be a chat answer (mic off) just as well as a voice
+     turn (mic on). A start also settles the watchdog below. */
+  window.FDX.onAgentSpeaking((on) => {
+    if (on) piperAccepted();
+    setSpeaking(on);
+  });
+
+  /* did the server's Piper TAKE the answer? An "agent-speaking on"
+     event settles it within moments of the hand-off; if nothing
+     arrives in time (the server has no Piper voice loaded, the link
+     dropped between the check and the send) the browser voice reads
+     instead — never a silently skipped answer. */
+  let piperTimer = null;
+  function piperAccepted() {
+    if (piperTimer) { clearTimeout(piperTimer); piperTimer = null; }
+  }
 
   /* Send is a Stop whenever ANYTHING is ongoing: askBusy covers answer
      generation, speaking covers the answer being read aloud (audio
@@ -870,26 +1048,10 @@
       askBusy ? "Stop generating" : speaking ? "Stop speaking" : "Send");
   }
 
-  /* the console's own voice is in the room (or its tail is): the mic
-     hears LAVA, not the user */
-  function consoleSpeaking() {
-    return speaking || Date.now() < echoTailUntil;
-  }
-
   function setSpeaking(on) {
     if (speaking === on) return;
     speaking = on;
-    /* Web Speech mode: both transitions forget any partial transcript —
-       once the console talks, what the recognizer holds is either echo
-       already or a superseded partial, and the mirror must not show it
-       (a typed draft survives; clearVoiceTranscript only touches
-       mirrored text). SERVER duplex mode keeps the transcript: full
-       duplex means partials keep mirroring WHILE LAVA speaks — the
-       clear comes on the barge-in, not on every spoken answer */
-    if (duplexMode !== "server") clearVoiceTranscript();
-    if (!on) echoTailUntil = Date.now() + ECHO_TAIL_MS;
     syncSendBtn();
-    syncMicTitle();   // LAVA's voice in the air: the mic tooltip says so
   }
 
   function setAskBusy(busy) {
@@ -899,17 +1061,16 @@
     if (!busy) input.focus();
   }
 
-  /* Stop means STOP, everywhere at once: the queued barge-in is dropped,
-     the browser's audio playback and speech synthesis fall silent on the
-     click itself (not on the server's confirmation), the WS interrupt
-     cuts the in-flight answer generation AND the host agent's own TTS,
-     and the busy state clears immediately — the button snaps back to
-     Send without waiting for the round-trip. A late answer for the
-     stopped turn still renders in the log but never speaks */
+  /* Stop means STOP, everywhere at once: the browser's audio playback
+     and speech synthesis fall silent on the click itself (not on the
+     server's confirmation), the WS interrupt cuts the in-flight answer
+     generation AND the host agent's own TTS, and the busy state clears
+     immediately — the button snaps back to Send without waiting for the
+     round-trip. A late answer for the stopped turn still renders in the
+     log but never speaks */
   let turnStopped = false;   // the user stopped this turn: keep it mute
 
   function stopGenerating() {
-    pendingBargein = "";      // stop means stop: no queued barge-in fires
     turnStopped = true;       // ...and the stopped turn's answer stays mute
     stopBrowserSpeech();      // audio playback + speech generation, NOW
     clearProgressLine();      // the narration dies with the turn
@@ -923,12 +1084,11 @@
     setAskBusy(false);        // immediate: no round-trip wait
   }
 
-  function submitQuestion(q, viaVoice) {
+  function submitQuestion(q) {
     if (!q || askBusy) return;
     turnStopped = false;     // a fresh turn: its answer may speak
     if (DEMO) {
-      demoChatTurn(q, viaVoice);
-      clearVoiceTranscript();   // sent in demo too: the mirror resets
+      demoChatTurn(q);
       return;
     }
     if (!wsOpen()) {
@@ -936,14 +1096,11 @@
                       : "not connected — is 'lava serve --web' running?");
       return;                   // NOT sent: keep the chatbox text for a retry
     }
-    /* the log shows the prompt verbatim: spoken or typed, no voice
-       tag trails it — the mic's orange state already says how it came */
+    /* the log shows the prompt verbatim, exactly as typed */
     addMsg("you", q);
-    if (!viaVoice) pendingBargein = "";   // typed input supersedes the queue
-    clearVoiceTranscript();   // sent (typed or spoken): chatbox starts clean
     clearProgressLine();      // a fresh turn: the narration starts clean too
     setAskBusy(true);
-    stopBrowserSpeech();   // a new question barge-ins over the spoken answer
+    stopBrowserSpeech();   // a new question cuts over the spoken answer
     /* retrieval is chat-scoped server-side: the chat id tells the
        engine which conversation's documents to search */
     ws.send(JSON.stringify({ type: "ask", question: q, chat_id: activeSession().id }));
@@ -978,615 +1135,45 @@
   });
 
   /* ------------------------------------------------------------------ */
-  /* voice input — full duplex only, straight from the mic button         */
-  /* ------------------------------------------------------------------ */
-  /* One voice mode: Full-Duplex. Clicking the mic starts it directly —
-     no mode popover, no waveform panel. The button's own color change
-     (orange fill + breathing ring) is the active indicator. The mic
-     stays hot: the interim ASR transcript is typed into the chatbox in
-     real time, and each finalized utterance is submitted as the next
-     question — the chatbox CLEARS when that utterance is sent (and
-     when it barge-ins: the interrupting speech becomes the question,
-     the box comes back empty for the next phrase). Mic on/off chirp:
-     a rising two-tone when the mic goes live, a falling one when it
-     stops, so activation and deactivation are audibly distinct. */
-
-  const micBtn = $("mic");
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  let rec = null;
-  let fullActive = false;    // full-duplex keep-alive flag
-  let restartTimer = null;
-
-  /* the mic button's tooltip tracks the fullduplex design's three
-     states. The LOOK has two (bare mic; orange waveform) — listening
-     and LAVA-speaking share the waveform, because the mic stays hot
-     either way — so the third state lives in the words alone: whose
-     voice is in the air, and that a barge-in is still heard */
-  let hostSpeaking = false;   // the HOST's speaker carries LAVA's voice
-
-  function syncMicTitle() {
-    const active = fullActive;
-    const lavaVoice = speaking || hostSpeaking;
-    micBtn.setAttribute("aria-pressed", active ? "true" : "false");
-    micBtn.setAttribute("aria-label", !active ? "Voice input"
-      : lavaVoice ? "LAVA is speaking — still listening; click to stop voice input"
-      : "Stop full-duplex voice input");
-    micBtn.title = !active
-      ? "Full-duplex voice input — click to talk, click again to stop"
-      : lavaVoice ? "LAVA speaking — still listening"
-      : "Full-duplex listening — click to stop";
-  }
-
-  function setMicActive(active) {
-    micBtn.classList.toggle("listening", active);
-    syncMicTitle();
-  }
-
-  function setupRec() {
-    rec = new SR();
-    rec.lang = navigator.language || "en-US";
-    rec.interimResults = true;
-    rec.continuous = true;
-    rec.maxAlternatives = 1;
-
-    rec.onresult = (ev) => {
-      /* ECHO GATE, first of all: while the console is speaking (plus the
-         tail), the mic is hearing LAVA'S OWN VOICE — drop the whole
-         event so the echo never reaches the mirror, never becomes a
-         question, never loops. The recognizer's own utterance state is
-         forgotten too (see setSpeaking); its next event after the gate
-         opens starts from the user's real speech */
-      if (consoleSpeaking()) return;
-      let interimText = "";
-      let finalText = "";
-      for (let i = ev.resultIndex; i < ev.results.length; i++) {
-        const t = ev.results[i][0].transcript;
-        if (ev.results[i].isFinal) {
-          finalText += t;
-        } else {
-          interimText += t;
-        }
-      }
-      /* the ASR transcript is typed into the chatbox in real time:
-         the chatbox mirrors what the recognizer hears — the interim
-         tail follows live and is replaced by the next, better guess.
-         A finalized utterance is SENT the moment it finalizes, and the
-         mirror resets with it (see clearVoiceTranscript): the next
-         phrase starts from an empty box, never stacked on sent text */
-      if (finalText) {
-        asrFinal += (asrFinal && !asrFinal.endsWith(" ") ? " " : "") + finalText.trim();
-        asrInterim = "";
-        reflectASR();
-        const q = finalText.trim();
-        if (q) sendVoice(q);
-      } else if (interimText.trim()) {
-        asrInterim = interimText.trim();
-        reflectASR();
-      } else {
-        asrInterim = "";
-        reflectASR();
-      }
-    };
-
-    rec.onerror = (ev) => {
-      if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
-        addSysLine("microphone blocked — allow mic access in the browser to talk to lava");
-        hardStopVoice();
-      } else if (ev.error === "network") {
-        addSysLine("speech service unreachable — try again");
-        hardStopVoice();
-      }
-      /* "no-speech" / "aborted" are normal endings, not errors */
-    };
-
-    rec.onend = () => {
-      if (fullActive) {
-        /* keep the mic hot: restart, retry once if the engine needs a beat */
-        try { rec.start(); } catch (e) {
-          restartTimer = setTimeout(() => {
-            if (fullActive) {
-              try { rec.start(); } catch (e2) { /* give up silently */ }
-            }
-          }, 400);
-        }
-        return;
-      }
-      hideMicState();
-    };
-  }
-
-  /* the chatbox mirrors the live transcript: finalized pieces + the
-     current interim hypothesis, capped like typed input */
-  let asrFinal = "";
-  let asrInterim = "";
-  let asrMirror = false;   // the chatbox currently mirrors ASR text
-  function reflectASR() {
-    let text = asrFinal;
-    if (asrInterim) text += (text ? " " : "") + asrInterim;
-    text = text.trim();
-    input.value = text.length > 4000 ? text.slice(0, 4000) : text;
-    asrMirror = true;
-  }
-
-  /* the full-duplex chatbox is a LIVE transcript, not a draft: once an
-     utterance is sent (or queued as a barge-in) it has left the box —
-     reset the mirror so the next phrase starts from a clean slate. A
-     draft the USER typed is left untouched (typing breaks the mirror);
-     the conversation log, not the composer, keeps the history */
-  function clearVoiceTranscript() {
-    asrFinal = "";
-    asrInterim = "";
-    if (asrMirror) {
-      input.value = "";
-      asrMirror = false;
-    }
-  }
-
-  /* typing in the chatbox breaks the ASR mirror: a user draft must
-     survive the clears that follow sent utterances and barge-ins */
-  input.addEventListener("input", () => { asrMirror = false; });
-
-  /* ------------------------------------------------------------------ */
-  /* mic chirps — activation and deactivation sound different            */
-  /* ------------------------------------------------------------------ */
-  /* Two synthesized tones each, Web Audio, no assets and no network: a
-     RISING pair when the mic goes live (C5 -> G5, the on-air chirp) and
-     a FALLING pair when it stops (E5 -> G4, off-air) — the direction is
-     the distinction, like a broadcast console. Best-effort by design:
-     a blocked autoplay policy or a missing AudioContext costs only the
-     sound, never the toggle (the button's color still tells the state). */
-  let audioCtx = null;
-
-  function micChime(on) {
-    try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      if (!audioCtx) audioCtx = new AC();
-      if (audioCtx.state === "suspended") audioCtx.resume();
-      const t0 = audioCtx.currentTime;
-      /* [frequency Hz, offset s, duration s] — on rises, off falls */
-      const tones = on
-        ? [[523.25, 0.00, 0.08], [783.99, 0.09, 0.12]]
-        : [[659.25, 0.00, 0.08], [392.00, 0.10, 0.15]];
-      for (const [freq, at, dur] of tones) {
-        const osc = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
-        osc.type = "sine";
-        osc.frequency.value = freq;
-        const start = t0 + at;
-        gain.gain.setValueAtTime(0.0001, start);
-        gain.gain.exponentialRampToValueAtTime(on ? 0.16 : 0.13, start + 0.015);
-        gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
-        osc.connect(gain);
-        gain.connect(audioCtx.destination);
-        osc.start(start);
-        osc.stop(start + dur + 0.03);
-      }
-    } catch (e) { /* audio unavailable — the visual state still flips */ }
-  }
-
-  function startVoice() {
-    asrFinal = "";
-    asrInterim = "";
-    asrMirror = false;   // a fresh session: typed text stays a draft
-    fullActive = true;
-    micChime(true);      // rising chirp: the mic is live
-    setMicActive(true);
-    /* two duplex engines, picked by the HOST's hello: the server's
-       streaming stack (Silero VAD + cloud ASR + Piper per the diagram)
-       when the host offers it, this browser's Web Speech otherwise —
-       same button, same live transcript, same barge-in contract */
-    if (serverDuplex && !DEMO && wsOpen()) startServerDuplex();
-    else startWebSpeech();
-    /* no "voice on" sys line: the orange mic button and the rising
-       chirp already announce it — the log stays a clean transcript */
-  }
-
-  function startWebSpeech() {
-    duplexMode = "webspeech";
-    if (!SR) {
-      addSysLine("voice input needs a Chromium-based browser with microphone access");
-      hardStopVoice();
-      return;
-    }
-    if (!rec) setupRec();
-    syncServerDuplex(true);
-    try { rec.start(); } catch (e) { /* already running */ }
-  }
-
-  function hardStopVoice() {
-    fullActive = false;
-    clearTimeout(restartTimer);
-    asrFinal = "";
-    asrInterim = "";
-    asrMirror = false;   // whatever is left in the box becomes a draft
-    micChime(false);     // falling chirp: the mic is off
-    setMicActive(false);
-    if (duplexMode === "server") {
-      sendDuplexStop();
-      stopServerDuplex();
-    } else {
-      syncServerDuplex(false);
-      try { if (rec) rec.stop(); } catch (e) { /* fine */ }
-    }
-  }
-
-  function stopVoice() {           // mic button while active
-    fullActive = false;
-    clearTimeout(restartTimer);
-    asrMirror = false;   // the transcript left in the box becomes a draft
-    micChime(false);     // falling chirp: the mic is off
-    /* the mic icon comes back ON THE CLICK: the mode is off the moment
-       the button was pressed — never parked on a third-party engine's
-       end event (a recognizer that died silently never fires one, and
-       the server-duplex branch has no button handler at all). The
-       recognizer's own onend -> hideMicState() afterwards is only a
-       redundant, idempotent echo */
-    setMicActive(false);
-    if (duplexMode === "server") {
-      sendDuplexStop();
-      stopServerDuplex();
-    } else {
-      syncServerDuplex(false);
-      try { rec.stop(); } catch (e) { /* already reverted */ }
-    }
-  }
-
-  function hideMicState() {
-    setMicActive(false);
-  }
-
-  micBtn.addEventListener("click", () => {
-    if (fullActive) { stopVoice(); return; }
-    startVoice();
-  });
-
-  /* keep the server's turn-taking in sync with the browser mic: the
-     live agent's barge-in monitor follows the browser's full-duplex
-     voice (best-effort: offline it stays a browser-local toggle) */
-  function syncServerDuplex(on) {
-    if (DEMO || !wsOpen()) return;
-    try { ws.send(JSON.stringify({ type: "duplex", mode: on ? "full" : "half" })); }
-    catch (e) { /* offline: stays a browser-local setting */ }
-  }
-
-  /* ------------------------------------------------------------------ */
-  /* server streaming duplex — the full-duplex diagram, browser end      */
-  /* ------------------------------------------------------------------ */
-  /* [Audio I/O] ⇄ [VAD + Endpointing] ⇄ [Streaming ASR] — the SERVER
-     runs the pipeline (Silero VAD + cloud ASR, per lava/web/duplex.py);
-     this side is the audio: raw mic PCM (16 kHz mono, 512-sample
-     windows) over the WebSocket as BINARY frames in, streamed TTS chunks
-     played out. Capture runs WITH echoCancellation — the browser
-     cancels its own playback from the mic — and the server raises its
-     VAD threshold while it streams TTS: FULL duplex, so a barge-in lands
-     mid-answer (the previous transcript clears, the interrupting speech
-     becomes the new one) instead of being gated to the gaps between
-     answers. */
-
-  let serverDuplex = false;   // hello: the host runs the streaming stack
-  let duplexMode = null;     // "server" (streaming) | "webspeech" (fallback)
-  let duplexReady = false;    // the server confirmed the session
-  let micStream = null;      // getUserMedia stream (server mode)
-  let captureCtx = null;      // 16 kHz AudioContext for the capture worklet
-  let captureNode = null;     // the worklet node (PCM -> WS)
-  let workletURL = null;      // Blob URL of the inline worklet
-  let playCtx = null;         // playback AudioContext (TTS chunks)
-  let ttsQueue = [];          // decoded AudioBuffers waiting their turn
-  let ttsSrc = null;          // the chunk currently playing
-  let ttsDone = false;        // the server finished its TTS stream
-
-  /* the capture worklet, inline (no extra file to serve): downsample to
-     16 kHz with a phase accumulator, window 512 samples — Silero's
-     window, the server's unit of work — and post Int16 PCM (1024 bytes
-     per 32 ms) as a transferable buffer */
-  const PCM_WORKLET_SRC = `
-class LavaPcm extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.win = new Float32Array(512);
-    this.n = 0;
-    this.step = 16000 / sampleRate;
-    this.phase = 0;
-  }
-  process(inputs) {
-    const ch = inputs[0] && inputs[0][0];
-    if (!ch) return true;
-    for (let i = 0; i < ch.length; i++) {
-      this.phase += this.step;
-      if (this.phase < 1) continue;
-      this.phase -= 1;
-      this.win[this.n++] = ch[i];
-      if (this.n === 512) {
-        const pcm = new Int16Array(512);
-        for (let k = 0; k < 512; k++) {
-          const s = Math.max(-1, Math.min(1, this.win[k]));
-          pcm[k] = s < 0 ? s * 0x8000 : s * 0x7fff;
-        }
-        this.port.postMessage(pcm.buffer, [pcm.buffer]);
-        this.n = 0;
-      }
-    }
-    return true;
-  }
-}
-registerProcessor("lava-pcm", LavaPcm);`;
-
-  async function startServerDuplex() {
-    duplexMode = "server";
-    duplexReady = false;
-    try {
-      /* chat-scoped like a typed ask: the session's turns publish into
-         this conversation (switching chats means a new duplex session) */
-      ws.send(JSON.stringify({ type: "duplex_start", chat_id: activeSession().id }));
-    } catch (e) { startWebSpeech(); return; }
-    /* the mic API itself must exist first: a page opened over plain
-       HTTP on another host (the appliance's LAN address) is not a
-       SECURE CONTEXT — the browser hides navigator.mediaDevices and no
-       permission prompt can ever appear. Web Speech cannot rescue it
-       (its recognizer needs the same secure page), so the honest
-       outcome is the named line + the mic back off — never a silent
-       dead mic, never a pointless fallback */
-    if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) {
-      addSysLine("the microphone needs a secure page — open the console " +
-                 "via http://localhost:<port> or https, not the LAN address");
-      hardStopVoice();
-      return;
-    }
-    /* the mic permission (the click is the gesture), with the browser's
-       AEC on: the console's own voice must not come back as a question */
-    try {
-      micStream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true,
-                 autoGainControl: true, channelCount: 1 }
-      });
-    } catch (e) {
-      /* name what actually happened: NotAllowedError is a permission
-         answer, NotFoundError is a machine with no mic — the user can
-         only fix what the message names */
-      addSysLine((e && e.name === "NotFoundError"
-                  ? "no microphone found on this machine"
-                  : e && e.name ? ("microphone unavailable (" + e.name + ")")
-                  : "microphone blocked — allow mic access in the browser to talk to lava"));
-      hardStopVoice();
-      return;
-    }
-    /* the toggle may have flipped while the permission prompt was up:
-    the session is over — close the stream we just opened (a live mic
-    track nobody listens to is an open mic) and stop here */
-    if (duplexMode !== "server") {
-      micStream.getTracks().forEach((t) => { try { t.stop(); } catch (e) { } });
-      micStream = null;
-      return;
-    }
-    /* the ready confirmation and the permission grant race: whichever
-       lands second starts the streaming */
-    if (duplexMode === "server" && duplexReady) beginDuplexCapture();
-    /* an unavailable stack answers duplex_unavailable -> Web Speech
-       (the session never confirmed; the stream never starts) */
-  }
-
-  async function beginDuplexCapture() {
-    if (!micStream) return;   // stopped while the session was confirming
-    if (captureNode) return;  // already streaming: never a second worklet
-    try {
-      if (!workletURL) {
-        workletURL = URL.createObjectURL(new Blob([PCM_WORKLET_SRC],
-          { type: "application/javascript" }));
-      }
-      const AC = window.AudioContext || window.webkitAudioContext;
-      captureCtx = new AC({ sampleRate: 16000 });
-      await captureCtx.audioWorklet.addModule(workletURL);
-      /* an AudioContext born outside the click (this runs when BOTH the
-         server's duplex_ready and the permission grant have landed —
-         usually a WS event, not a gesture) can start SUSPENDED by the
-         browser's autoplay policy: a suspended context runs no worklet,
-         streams no frames, and raises no error anywhere — THE silent
-         dead mic. Resume it; if the browser still refuses, say so and
-         fall back to Web Speech rather than pretending to listen */
-      if (captureCtx.state === "suspended") {
-        try { await captureCtx.resume(); } catch (e) { }
-      }
-      if (captureCtx.state !== "running") {
-        addSysLine("audio capture is suspended by the browser — click the mic again");
-        stopServerDuplex();
-        startWebSpeech();
-        return;
-      }
-      const src = captureCtx.createMediaStreamSource(micStream);
-      captureNode = new AudioWorkletNode(captureCtx, "lava-pcm",
-        { numberOfInputs: 1, numberOfOutputs: 0 });
-      captureNode.port.onmessage = (ev) => {
-        if (duplexMode === "server" && wsOpen()) {
-          try { ws.send(ev.data); } catch (e) { /* a dropped frame is 32 ms */ }
-        }
-      };
-      src.connect(captureNode);   // the worklet does the rest
-    } catch (e) {
-      addSysLine("audio capture unavailable in this browser — falling back to Web Speech");
-      stopServerDuplex();
-      startWebSpeech();
-    }
-  }
-
-  function sendDuplexStop() {
-    if (wsOpen()) {
-      try { ws.send(JSON.stringify({ type: "duplex_stop" })); } catch (e) { }
-    }
-  }
-
-  function stopServerDuplex() {
-    duplexMode = null;
-    duplexReady = false;
-    hostSpeaking = false;   // the session is over: no host voice to name
-    if (captureNode) {
-      try { captureNode.port.onmessage = null; captureNode.disconnect(); } catch (e) { }
-      captureNode = null;
-    }
-    if (captureCtx) { try { captureCtx.close(); } catch (e) { } captureCtx = null; }
-    if (micStream) {
-      micStream.getTracks().forEach((t) => { try { t.stop(); } catch (e) { } });
-      micStream = null;
-    }
-    stopTtsPlayback();
-  }
-
-  /* streamed TTS playback: chunks decode and play IN ORDER — the first
-     sentence sounds while the rest is still being synthesized. A Stop,
-     a barge-in or a new question empties the queue and cuts the source;
-     one undecodable chunk skips without breaking the stream. Chunks of
-     a turn the user STOPPED never play: turnStopped gates the whole
-     stream, not just the first chunk (the server stops synthesizing on
-     its own interrupt, but the chunks already in flight must die here
-     too — Stop means STOP everywhere at once) */
-  async function playTtsChunk(data) {
-    if (duplexMode !== "server") return;   // a late chunk after a stop
-    if (turnStopped) return;               // the stopped turn stays mute
-    try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!playCtx) playCtx = new AC();
-      if (playCtx.state === "suspended") { try { await playCtx.resume(); } catch (e) { } }
-      const raw = data instanceof ArrayBuffer ? data : await data.arrayBuffer();
-      const buf = await playCtx.decodeAudioData(raw);
-      ttsQueue.push(buf);
-      ttsDrain();
-    } catch (e) { /* one bad chunk skips, never breaks the stream */ }
-  }
-
-  function ttsDrain() {
-    if (ttsSrc) return;                     // a chunk is playing
-    if (!ttsQueue.length) {
-      if (ttsDone) setSpeaking(false);      // the stream ended and drained
-      return;
-    }
-    if (turnStopped) {                      // the turn died mid-drain: the
-      ttsQueue = [];                       // rest of the queue dies with it
-      return;
-    }
-    const src = playCtx.createBufferSource();
-    src.buffer = ttsQueue.shift();
-    src.connect(playCtx.destination);
-    src.onended = () => { if (ttsSrc === src) ttsSrc = null; ttsDrain(); };
-    ttsSrc = src;
-    try { src.start(); } catch (e) { ttsSrc = null; ttsDrain(); }
-    setSpeaking(true);   // the answer is being read aloud: Stop stays up
-  }
-
-  function stopTtsPlayback() {
-    ttsQueue = [];
-    ttsDone = false;
-    if (ttsSrc) { try { ttsSrc.stop(); } catch (e) { } }
-    ttsSrc = null;
-    setSpeaking(false);
-  }
-
-  /* stop the mic when the tab goes to the background */
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden && fullActive) hardStopVoice();
-  });
-
-  /* ------------------------------------------------------------------ */
-  /* browser TTS — answers spoken IN the browser (Web Speech API)          */
+  /* browser TTS — the fdx-less fallback voice (Web Speech API)           */
   /* ------------------------------------------------------------------ */
 
-  /* The server's speakers carry the Pi's own voice turns; answers to
-     questions asked FROM this browser (typed or through its mic) are
-     spoken here, so a laptop session hears the response. Best-effort by
-     design: the text is already in the chat log, TTS failing must never
-     break a turn. Citation markers [n] are stripped: they are for
-     reading, not for saying.
-
-     Two engines, best first:
-     1. the SERVER's neural Piper voice (GET /tts, offered in hello) —
-        the same natural voice the Pi speaks with. The browser's own
-        speechSynthesis is the fallback precisely because system voices
-        are the robotic ones people complain about;
-     2. speechSynthesis with the least-robotic system voice we can find
-        (Premium/Enhanced/Neural/Google tiers before compact defaults). */
+  /* Answers are normally read by the server's local Piper over the fdx
+     link; this browser speechSynthesis is only the fallback for when
+     the link is down (or Piper never took the answer — the watchdog).
+     Best-effort by design: the text is already in the chat log, TTS
+     failing must never break a turn. Citation markers [n] are
+     stripped: they are for reading, not for saying. The least-robotic
+     system voice available is picked (Premium/Enhanced/Neural/Google
+     tiers before compact defaults). */
   const browserTTS = "speechSynthesis" in window;
-  let serverVoice = false;   // hello.tts: the host offers /tts
-  let activeAudio = null;    // <audio> playing a server-Piper clip
-  let saidSystemVoice = false;   // the fallback was named once, not per turn
-
-  function noteSystemVoice(why) {
-    /* the system voice is a FALLBACK, and a silent one is a mystery
-       ("why is TTS the browser default?") — one line says whose voice
-       is speaking and why, once per page load */
-    if (saidSystemVoice) return;
-    saidSystemVoice = true;
-    addSysLine(why);
-  }
 
   let speechEpoch = 0;   // bumped on every stop: stale synth callbacks die
 
   function stopBrowserSpeech() {
-    speechEpoch++;   // an in-flight /tts fetch aborts instead of playing
-    stopTtsPlayback();   // the streamed TTS queue dies with everything else
-    if (activeAudio) {
-      try { activeAudio.pause(); } catch (e) { }
-      activeAudio = null;
-    }
+    speechEpoch++;
     if (browserTTS) { try { window.speechSynthesis.cancel(); } catch (e) { } }
+    /* the fdx reading (local Piper) dies with the browser voice: one
+     * Stop silences every voice the console has */
+    if (window.FDX.speakStop) window.FDX.speakStop();
     setSpeaking(false);   // the console stopped talking: Send returns
   }
 
   function speakInBrowser(text) {
-    /* citation markers are for reading, not for saying: the voice
-       never speaks "[1]" */
-    const spoken = String(text || "").replace(/\s*\[\d+\]/g, "").trim();
+    /* the voice reads what the bubble SHOWS: the formatting rules come
+       from markup.yaml (the same data the page renders with), and math
+       becomes words — no delimiter list lives in this file. */
+    const raw = String(text || "");
+    const spoken = window.LavaSpeech
+      ? window.LavaSpeech.speakable(raw, markupRules)
+      : raw.replace(/\s*\[\d+\]/g, "").trim();
     if (!spoken) return;
-    if (!browserTTS && !serverVoice) return;   // nothing can talk: no Stop state
+    if (!browserTTS) return;   // nothing can talk: no Stop state
     /* this speech turn's identity: a Stop click (or a newer answer)
        bumps the epoch and every callback captured below dies silently */
     const epoch = ++speechEpoch;
     setSpeaking(true);   // the answer is being read aloud: Stop stays up
-    if (serverVoice) {
-      speakWithServerVoice(spoken, epoch);   // falls back to the system voice
-      return;
-    }
-    if (browserTTS) {
-      noteSystemVoice("no neural voice on this host — answers use the " +
-                      "browser's system voice (see the piper setup notes " +
-                      "in models/README.md)");
-      speakSystem(spoken, epoch);
-      return;
-    }
-    setSpeaking(false);  // no voice at all: the text is already in the log
-  }
-
-  async function speakWithServerVoice(spoken, epoch) {
-    try {
-      /* the WHOLE answer: /tts synthesizes every sentence and returns
-         one concatenated clip — no length cap anywhere in the chain */
-      const r = await fetch("/tts?text=" + encodeURIComponent(spoken));
-      if (epoch !== speechEpoch) return;   // stopped mid-synthesis
-      if (!r.ok) throw new Error("tts " + r.status);
-      const blob = await r.blob();
-      if (epoch !== speechEpoch) return;   // stopped before the clip landed
-      /* replace a previous clip WITHOUT bumping the epoch (a full
-         stopBrowserSpeech() here would orphan this turn's own callbacks) */
-      if (activeAudio) { try { activeAudio.pause(); } catch (e) { } }
-      const a = new Audio(URL.createObjectURL(blob));
-      activeAudio = a;
-      a.onended = a.onerror = () => {
-        if (activeAudio === a) activeAudio = null;
-        if (epoch === speechEpoch) setSpeaking(false);   // read to the end
-      };
-      await a.play();
-      return;
-    } catch (e) { /* synth outage or autoplay refusal: system voice */ }
-    if (epoch !== speechEpoch) return;   // stopped while failing: stay mute
-    if (browserTTS) {
-      /* the host ADVERTISED the neural voice and then could not deliver
-         it: say which one is actually speaking, or "the TTS sounds like
-         the browser default" is an unfixable mystery */
-      noteSystemVoice("neural voice unavailable (" +
-                      ((e && e.message) || "tts failed") +
-                      ") — using the browser's system voice");
-      speakSystem(spoken, epoch);
-    } else {
-      setSpeaking(false);               // no fallback voice: nothing plays
-    }
+    speakSystem(spoken, epoch);
   }
 
   const NATURAL_VOICE_RE =
@@ -1645,38 +1232,6 @@ registerProcessor("lava-pcm", LavaPcm);`;
     }
     if (cur.trim()) chunks.push(cur.trim());
     return chunks.length ? chunks : [spoken];
-  }
-
-  /* full-duplex barge-in: speech captured while a turn was answering.
-     The server's full mode promises "the interrupting speech is kept and
-     becomes the next question" — the browser mode honors the same: the
-     utterance cuts the in-flight turn and is answered next, never
-     dropped on the floor. The chatbox CLEARS the moment the barge-in is
-     captured: the phrase is in flight (queued), not sitting in the
-     composer — the next phrase starts from a clean slate */
-  let pendingBargein = "";
-
-  function flushPendingBargein() {
-    const q = pendingBargein;
-    pendingBargein = "";
-    if (q && !askBusy) submitQuestion(q, true);
-  }
-
-  function sendVoice(q) {
-    if (!askBusy) { submitQuestion(q, true); return; }
-    if (!wsOpen()) {   // demo / offline: no live turn to cut
-      addSysLine("one moment — lava is still answering (stop it to barge in)");
-      return;          // NOT a barge-in: the text stays for a manual send
-    }
-    /* REAL barge-in: keep the utterance, cut the active turn (WS
-       "interrupt"), and submit it as the next question the moment the
-       turn confirms the interrupt — or completes first, in which case
-       the flush on "answer" sends it anyway */
-    pendingBargein = q;
-    addSysLine("barge-in — interrupting the current answer…");
-    clearVoiceTranscript();   // the barge-in left the chatbox — clean slate
-    stopBrowserSpeech();
-    try { ws.send(JSON.stringify({ type: "interrupt" })); } catch (e) { }
   }
 
   /* ------------------------------------------------------------------ */
@@ -1740,6 +1295,17 @@ registerProcessor("lava-pcm", LavaPcm);`;
     if (/\.(png|jpe?g|gif|bmp|webp|tiff?)$/.test(n)) return "img";
     if (/\.(zip|tar|gz|7z)$/.test(n)) return "zip";
     return "txt";
+  }
+
+  /* an IMAGE source is readable even without indexed text: the vision
+     model reads the file on demand, so its manifest placeholder is a
+     success, not the unreadable mark. The server sends `kind`; the
+     extension is the fallback for sessions saved before that field. */
+  const IMAGE_KIND_RE = /^(?:image|png|jpe?g|gif|bmp|webp|tiff?)$/i;
+  const IMAGE_FILE_RE = /\.(?:png|jpe?g|gif|bmp|webp|tiff?)$/i;
+  function isImageSource(s) {
+    return !!s && (IMAGE_KIND_RE.test(String(s.kind || "")) ||
+                   IMAGE_FILE_RE.test(String(s.file || "")));
   }
 
 
@@ -1984,7 +1550,7 @@ registerProcessor("lava-pcm", LavaPcm);`;
     sourcesBody.textContent = "";
     if (!visible.length) {
       sourcesBody.appendChild(el("p", "sources-empty",
-        "no sources in this chat yet — add files with + to start"));
+        "no sources in this chat yet"));
     } else {
       for (const item of visible) {
         sourcesBody.appendChild(sourceRow(item));
@@ -2010,9 +1576,9 @@ registerProcessor("lava-pcm", LavaPcm);`;
     const main = el("div", "src-main");
     main.appendChild(el("div", "src-name", s.file));
     row.appendChild(main);
-    row.appendChild(statusMark(s));
     /* delete: removes the source from this chat's list AND from the
-       retrieval corpus (server rebuilds the index without it) */
+       retrieval corpus (server rebuilds the index without it). It sits
+       LEFT of the status mark — the status is the row's last word. */
     const del = el("button", "src-del");
     del.type = "button";
     del.setAttribute("aria-label", "Delete source " + s.file);
@@ -2026,12 +1592,16 @@ registerProcessor("lava-pcm", LavaPcm);`;
       deleteSource(s);
     });
     row.appendChild(del);
+    row.appendChild(statusMark(s));
     return row;
   }
 
   function sourceFailed(s) {
-    return !!s.failed ||
-      (!!s.checked && ((s.chunks | 0) === 0 || s.placeholders > 0));
+    if (s.failed) return true;
+    /* an image's placeholder row is its indexed record, not a failed
+       read: the vision path reads the file itself (see isImageSource) */
+    if (isImageSource(s)) return false;
+    return !!s.checked && ((s.chunks | 0) === 0 || s.placeholders > 0);
   }
 
   /* the processing status, one mark: spinner (still uploading, indexing,
@@ -2053,7 +1623,9 @@ registerProcessor("lava-pcm", LavaPcm);`;
         '<path d="M6.5 6.5l11 11m0-11l-11 11" fill="none" stroke="currentColor" ' +
         'stroke-width="2.4" stroke-linecap="round"/></svg>';
     } else {
-      mark.title = "ready";
+      mark.title = isImageSource(s)
+        ? "ready — LAVA can read this image"
+        : "ready";
       mark.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">' +
         '<path d="M5.5 12.5l4.5 4.5L19 8" fill="none" stroke="currentColor" ' +
         'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -2274,15 +1846,12 @@ registerProcessor("lava-pcm", LavaPcm);`;
       return;
     }
     ws.onmessage = (ev) => {
-      /* a BINARY frame is streamed TTS audio: the tts_chunk event right
-         before it announced it; everything else is JSON */
-      if (typeof ev.data !== "string") { playTtsChunk(ev.data); return; }
+      /* every frame this server sends is JSON text (no binary audio
+         rides the socket anymore); anything else is ignored */
+      if (typeof ev.data !== "string") return;
       try { handleEvent(JSON.parse(ev.data)); } catch (e) { /* ignore */ }
     };
     ws.onclose = () => {
-      /* the socket died: the server session died with it — the mic
-         must not sit silently hot streaming into a closed pipe */
-      if (duplexMode === "server") hardStopVoice();
       scheduleReconnect();
     };
     ws.onerror = () => { /* onclose follows */ };
@@ -2291,74 +1860,49 @@ registerProcessor("lava-pcm", LavaPcm);`;
   function handleEvent(ev) {
     if (!ev || typeof ev !== "object") return;
     switch (ev.type) {
-      case "hello":
-        /* the agent reports its turn-taking mode. The popover is gone:
-           the browser's mic is its own full-duplex toggle, so the hello
-           mode is informational only (it still drives nothing here). */
-        /* the host's neural Piper voice: prefer it over this browser's
-           robotic system voices for every spoken answer */
-        serverVoice = !!ev.tts;
-        /* the host runs the streaming duplex stack (Silero VAD +
-           cloud ASR + Piper): the mic button streams PCM to the server
-           pipeline instead of this browser's Web Speech */
-        serverDuplex = ev.duplex === "server";
-        break;
-
       case "user":
-        /* chat-scoped events carry chat_id: a turn from another tab's
-           chat (or the shared voice scope) renders in THIS log only when
-           it carries no chat scope or this chat's id */
-        if (ev.chat_id && ev.chat_id !== activeSession().id) break;
-        /* spoken turns render like typed ones: the bare text, no voice
-           suffix — the conversation reads as a plain transcript */
-        if (ev.via !== "chat") {
-          turnStopped = false;   /* a fresh voice turn: a stale Stop from
-             the previous turn must not mute THIS turn's answer (typed
-             turns reset it in submitQuestion; voice turns never passed
-             through it) */
-          addMsg("you", ev.text || "");
-          /* the turn the duplex session dispatched has left the
-           * composer: its asr_final is in the log now — the chatbox
-           * comes back empty for the next phrase (the same reset a
-           * sent typed draft gets) */
-          clearVoiceTranscript();
-          /* a voice turn from the host's mic is a turn in flight here
-             too: the console's button becomes Stop until its answer (or
-             an interrupt) lands — and it is stoppable from any tab */
-          setAskBusy(true);
-        }
+        /* the server publishes every ask for the history/replay (tests
+           and other consumers listen); this UI renders its own typed
+           prompts in submitQuestion the moment they are sent, so the
+           echo does nothing here */
         break;
 
       case "answer":
         /* an answer to another chat's question belongs to that chat's
-           log, not this one's */
+           log, not this one */
         if (ev.chat_id && ev.chat_id !== activeSession().id) break;
         clearProgressLine();  /* the narration dies with the turn */
         addMsg("lava", ev.text || "", ev);
-        if (ev.via === "chat") {
-          if (askBusy) setAskBusy(false);
-          /* flush BEFORE speaking: a queued barge-in resubmits (which
-             calls stopBrowserSpeech), and in the old order that cancelled
-             the speech this very handler had just started — a stale
-             queued barge-in silenced every following answer */
-          flushPendingBargein();
-          if (!askBusy) {
-            /* asked from THIS browser: speak the response here (the Pi
-               speaks its own voice turns through its speaker). A turn
-               the user STOPPED renders in the log but never speaks */
-            if (turnStopped) turnStopped = false;
-            else speakInBrowser(ev.text || "");
+        if (askBusy) setAskBusy(false);
+        if (!askBusy) {
+          /* an answer to a question this console asked: speak it here.
+             A turn the user STOPPED renders in the log but never speaks.
+             The fdx link is up: the answer is read by the LOCAL PIPER
+             voice (the text goes over the fdx socket, the audio streams
+             back here) — the browser voice is only the fdx-less
+             fallback. The speakable text is the same either way. */
+          if (turnStopped) turnStopped = false;
+          else if (window.FDX.canSpeak && window.FDX.speak) {
+            /* the fdx link is up: the server's local Piper reads it —
+               mic on or off. A new answer supersedes any watchdog the
+               previous one left pending. */
+            piperAccepted();
+            const raw = String(ev.text || "");
+            const spoken = window.LavaSpeech
+              ? window.LavaSpeech.speakable(raw, markupRules)
+              : raw.replace(/\s*\[\d+\]/g, "").trim();
+            if (spoken) {
+              setSpeaking(true);          // the reading owns the Send button
+              piperTimer = setTimeout(() => {
+                piperTimer = null;
+                if (!speaking) return;    // Stop/barge-in already won
+                setSpeaking(false);
+                speakInBrowser(spoken);   // Piper never took it: fallback
+              }, 3000);
+              window.FDX.speak(spoken);
+            }
           }
-        } else {
-          if (askBusy) setAskBusy(false);
-          /* a duplex turn on a host WITHOUT Piper: the session marked
-             the answer speak_local — this browser voices it with its own
-             engine (with Piper, the session streams the audio instead,
-             and nothing speaks here) */
-          if (ev.speak_local && !turnStopped) {
-            turnStopped = false;
-            speakInBrowser(ev.text || "");
-          }
+          else speakInBrowser(ev.text || "");
         }
         break;
 
@@ -2367,7 +1911,6 @@ registerProcessor("lava-pcm", LavaPcm);`;
         clearProgressLine();  /* the turn was cut: the narration goes too */
         addSysLine("interrupted");
         if (askBusy) setAskBusy(false);
-        flushPendingBargein();     // the barge-in speech becomes the question
         break;
 
       case "tool":
@@ -2381,7 +1924,7 @@ registerProcessor("lava-pcm", LavaPcm);`;
       case "agent_progress":
         /* the agentic loop thinking out loud, one line at a time:
            what it's doing NOW, in its own words. Renders only in this
-           chat's turns; the duplex session speaks the same line */
+           chat's turns */
         if (ev.chat_id && ev.chat_id !== activeSession().id) break;
         setProgressLine(ev.text || "");
         break;
@@ -2463,87 +2006,8 @@ registerProcessor("lava-pcm", LavaPcm);`;
 
       case "error":
         addSysLine(ev.message || "error");
-        if (ev.ask) { setAskBusy(false); flushPendingBargein(); }
+        if (ev.ask) setAskBusy(false);
         if (ev.ask) clearProgressLine();  /* the turn died: the narration goes */
-        break;
-
-      case "duplex":
-        /* the agent confirmed a mode switch. The popover is gone; the
-           browser's mic toggle stays the single source of truth for ITS
-           voice input, so the broadcast is informational only. */
-        break;
-
-      case "duplex_ready":
-        /* the server's streaming session is live: the mic starts
-           streaming PCM once the permission grant lands (the two race;
-           whichever comes second starts the capture) */
-        duplexReady = true;
-        if (duplexMode === "server" && micStream) beginDuplexCapture();
-        break;
-
-      case "duplex_unavailable":
-        /* the host runs no VAD/ASR: no dead mic — this browser's Web
-           Speech duplex takes the same button over */
-        if (duplexMode === "server") {
-          stopServerDuplex();
-          startWebSpeech();
-        }
-        break;
-
-      case "duplex_state":
-        /* listening | turning | speaking — the server's state manager.
-           The button's look stays the waveform either way (the design's
-           third state: LAVA speaking, STILL listening); the speaking
-           flag re-aims the tooltip at whose voice is in the air */
-        if (duplexMode === "server") {
-          hostSpeaking = ev.state === "speaking";
-          syncMicTitle();
-        }
-        break;
-
-      case "asr_partial":
-        /* the live hypothesis, streamed as the user speaks (the full
-           transcript so far, not a delta): the chatbox mirrors it in
-           real time, before anything is sent */
-        if (duplexMode === "server") {
-          asrFinal = "";
-          asrInterim = (ev.text || "").trim();
-          reflectASR();
-        }
-        break;
-
-      case "asr_final":
-        /* the endpoint's authoritative transcript. It shows in the box
-           until the turn it dispatched publishes its "user" event — then
-           the phrase has left the composer and the box resets */
-        if (duplexMode === "server") {
-          asrInterim = "";
-          asrFinal = (ev.text || "").trim();
-          reflectASR();
-        }
-        break;
-
-      case "barge_in":
-        /* speech mid-answer: the previous transcript is COMPLETELY
-           cleared from the chatbox — the new utterance's partials
-           replace it — and the streamed answer stops mid-sentence */
-        addSysLine("barge-in — interrupting the current answer…");
-        stopBrowserSpeech();
-        clearVoiceTranscript();
-        break;
-
-      case "tts_chunk":
-        /* a binary WAV frame follows right behind this event: the
-           chunk's seq (the socket guarantees the order; seq is the
-           bookkeeping) */
-        ttsDone = false;
-        break;
-
-      case "tts_done":
-        /* the stream ended: once the queue drains, the console stops
-           talking and Send returns */
-        ttsDone = true;
-        ttsDrain();
         break;
 
       case "pong":
@@ -2626,8 +2090,8 @@ registerProcessor("lava-pcm", LavaPcm);`;
      narration line while it "works" (agent_progress is what a real
      server sends), then the cited answer. Tool calls render nowhere
      in this UI — on purpose — so the demo doesn't fake them either. */
-  function demoChatTurn(q, viaVoice) {
-    addMsg("you", q);   // demo twin: no voice tag either
+  function demoChatTurn(q) {
+    addMsg("you", q);
     setAskBusy(true);
     const token = ++demoToken;
     setTimeout(() => {
@@ -2638,7 +2102,7 @@ registerProcessor("lava-pcm", LavaPcm);`;
       if (token !== demoToken) return;
       clearProgressLine();
       addMsg("lava",
-        "The Aurora B sensor is rated IP67. [1] The housing is sealed against " +
+        "The Aurora B sensor is rated **IP67**. [1] The housing is sealed against " +
         "dust and brief immersion. [2] Its detection score is " +
         "\\(S = \\frac{TP}{TP + FP}\\). [1]",
         { verdict: "SUPPORTED", outcome: "ANSWERED",
@@ -2658,17 +2122,13 @@ registerProcessor("lava-pcm", LavaPcm);`;
 
   renderChatList();
   renderSession();
+  loadMarkupRules();     // async: rules land right after, log redraws
   refreshSources();
   renderChatSources();   // panel paints the active chat's (empty) sources
 
-  if (DEMO) {
-    /* optional mic-state preview without a mic: ?demo=1&voice=1 lights
-       the full-duplex button — waveform, tooltip and all — so the
-       active state can be inspected offline */
-    if (params.get("voice") === "1") { fullActive = true; setMicActive(true); }
-  } else if (!wsURL()) {
+  if (!DEMO && !wsURL()) {
     addSysLine("open this page via 'lava serve --web', or add ?demo=1 to preview");
-  } else {
+  } else if (!DEMO) {
     connect();
   }
 

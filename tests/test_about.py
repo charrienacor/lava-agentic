@@ -9,6 +9,9 @@ prove the whole chain reads it:
   line, the agentic system prompt's identity fact — follows the
   metadata: point the reader at DIFFERENT metadata and every answer
   changes with it (the no-hardcode proof);
+* the name is gated to identity asks on every path: asked ("who
+  created you"), it is stated — greeted ("hi"), it never even enters
+  the model's context, so no reply can volunteer it;
 * the reader's two routes agree (tomllib and the 3.10 line reader), and
   email-shaped author fields clean to the name alone;
 * the related identity shapes ("who is your creator", "who developed
@@ -27,7 +30,7 @@ from types import SimpleNamespace
 
 import lava.about as about
 from lava import __version__  # noqa: F401  (package import side effects)
-from lava.agent import _SELF_RE, _is_meta, _meta_answer
+from lava.agent import _is_meta, _meta_answer
 from lava.tools import build_registry
 from lava.web.events import EventBus
 
@@ -56,21 +59,27 @@ authors = [{ name = "Somebody Else Entirely" }]
 @contextmanager
 def metadata_pointing_at(pyproject_text: str):
     """Point the reader at different packaging: the installed route is
-    stubbed out and the checkout route reads the given text instead."""
+    stubbed out and the checkout route reads the given text instead —
+    for BOTH metadata reads, the author's and the version's."""
     before = about._PYPROJECT
     with tempfile.TemporaryDirectory() as tmp:
         alt = Path(tmp) / "pyproject.toml"
         alt.write_text(pyproject_text, encoding="utf-8")
         about._PYPROJECT = alt
         about.author.cache_clear()
+        about.version.cache_clear()
         try:
             with unittest.mock.patch.object(
                     about, "_from_installed_metadata",
-                    return_value=""):
+                    return_value=""), \
+                    unittest.mock.patch.object(
+                        about, "_version_from_metadata",
+                        return_value=""):
                 yield
         finally:
             about._PYPROJECT = before
             about.author.cache_clear()
+            about.version.cache_clear()
 
 
 class AboutAuthorTest(unittest.TestCase):
@@ -113,6 +122,49 @@ class AboutAuthorTest(unittest.TestCase):
         self.assertEqual(about._clean(""), "")
 
 
+class AboutVersionTest(unittest.TestCase):
+    """The version reader: whatever the packaging says, and nothing
+    else — the same single-source rule the author follows. The
+    written-down ``__version__ = ...`` literal this replaces was a
+    second copy of pyproject.toml's line that could disagree with it;
+    a reader cannot."""
+
+    def test_version_is_what_the_packaging_says(self):
+        # the test parses pyproject.toml itself — a chain check, not a
+        # copied string: bump the packaging, this still passes
+        with (_ROOT / "pyproject.toml").open("rb") as f:
+            want = tomllib.load(f)["project"]["version"]
+        self.assertEqual(about.version(), want)
+        self.assertTrue(about.version())      # the packaging names one
+
+    def test_dunder_version_delegates_to_the_same_read(self):
+        import lava
+        self.assertEqual(lava.__version__, about.version())
+
+    def test_the_version_follows_the_metadata_not_the_code(self):
+        """THE no-hardcode proof: different packaging, different version
+        — the code has no number of its own to fall back on."""
+        alt = '[project]\nname = "lava"\nversion = "9.9.9"\n'
+        with metadata_pointing_at(alt):
+            self.assertEqual(about.version(), "9.9.9")
+            import lava
+            self.assertEqual(lava.__version__, "9.9.9")
+
+    def test_no_version_named_is_no_version_claimed(self):
+        with metadata_pointing_at('[project]\nname = "lava"\n'):
+            self.assertEqual(about.version(), "")
+
+    def test_the_3_10_line_reader_agrees_with_tomllib(self):
+        text = (_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        with (_ROOT / "pyproject.toml").open("rb") as f:
+            want = tomllib.load(f)["project"]["version"]
+        self.assertEqual(about._version_from_the_line(text), want)
+        # a version line OUTSIDE [project] is not the project's version
+        stray = ('[tool.setuptools]\nversion = "0.0.1"\n'
+                 '[project]\nname = "lava"\n')
+        self.assertEqual(about._version_from_the_line(stray), "")
+
+
 class CreatorQuestionTest(unittest.TestCase):
     """Who-created-you and its relatives: triaged as meta (zero tools)
     and answered with the metadata's author."""
@@ -122,7 +174,7 @@ class CreatorQuestionTest(unittest.TestCase):
         self.ctx = None
 
     def answer(self, question: str) -> str:
-        return _meta_answer({"via": "chat"}, self.ctx, self.agent,
+        return _meta_answer({}, self.ctx, self.agent,
                             question)["text"]
 
     def test_the_creator_shapes_are_identity_asks(self):
@@ -131,15 +183,18 @@ class CreatorQuestionTest(unittest.TestCase):
                   "who is your creator", "who's your maker",
                   "who was your developer", "who are you",
                   "what's your name", "tell me about yourself",
-                  "are you a bot"):
-            self.assertTrue(_SELF_RE.search(q), q)
+                  "are you a bot", "  who are you?  "):
+            # padding too: the classifier strips, so a padded identity
+            # ask is still an identity ask
+            self.assertTrue(about.identity_ask(q), q)
             self.assertTrue(_is_meta(q), q)
 
     def test_a_content_question_is_not_an_identity_ask(self):
         for q in ("what did you find about the revenue",
                   "who are the signers of the lease",
-                  "what is your deductible in policy.pdf"):
-            self.assertFalse(_SELF_RE.search(q), q)
+                  "what is your deductible in policy.pdf",
+                  "hi there", "hello!", "hey"):
+            self.assertFalse(about.identity_ask(q), q)
 
     def test_the_creator_is_named_from_the_metadata(self):
         text = self.answer("who created you")
@@ -168,8 +223,10 @@ class CreatorQuestionTest(unittest.TestCase):
 
 class AgenticPromptAuthorTest(unittest.TestCase):
     """The LLM path: the system prompt carries the author as a runtime
-    fact from the same metadata — the loop states what the packaging
-    says, never a name it invented."""
+    fact from the same metadata — but ONLY on an identity ask, so the
+    name is never in the model's context to volunteer at a greeting.
+    The loop states what the packaging says when asked, never a name
+    it invented, and has no name at all to say when not asked."""
 
     def setUp(self):
         from lava.agent import Agent
@@ -182,20 +239,38 @@ class AgenticPromptAuthorTest(unittest.TestCase):
         self.ctx = ToolContext(workspace=Path(self.workspace),
                                chat_id=None, corpus=None)
 
-    def test_the_prompt_states_the_metadata_author(self):
-        prompt = self.loop._system_prompt(self.ctx)
-        self.assertIn(f"you were created by {about.author()}", prompt)
+    def test_an_identity_asks_prompt_states_the_metadata_author(self):
+        prompt = self.loop._system_prompt(self.ctx, "who created you")
+        self.assertIn(f"You were created by {about.author()}", prompt)
+
+    def test_a_greeting_prompt_carries_no_author(self):
+        """THE leak this gating exists for: a greeting reaches the
+        model (the agentic path answers small talk itself), and the
+        prompt must carry no name for it to volunteer — "Hi, I'm lava,
+        created by …" to someone who only said hi is the name given
+        unasked."""
+        for q in ("hi", "hi there", "hello!", "hey", "good morning",
+                  "what's up", "thanks"):
+            prompt = self.loop._system_prompt(self.ctx, q)
+            self.assertNotIn(about.author(), prompt, q)
+            self.assertNotIn("created by", prompt, q)
+
+    def test_a_content_asks_prompt_carries_no_author(self):
+        for q in ("summarize the lease", "what is the deductible?",
+                  "run cat hello.txt"):
+            prompt = self.loop._system_prompt(self.ctx, q)
+            self.assertNotIn(about.author(), prompt, q)
 
     def test_the_prompt_follows_the_metadata_not_the_code(self):
         with metadata_pointing_at(ALT_PYPROJECT):
-            prompt = self.loop._system_prompt(self.ctx)
-        self.assertIn("you were created by Somebody Else Entirely",
+            prompt = self.loop._system_prompt(self.ctx, "who created you")
+        self.assertIn("You were created by Somebody Else Entirely",
                       prompt)
         self.assertNotIn("Nacor", prompt)
 
     def test_no_author_named_no_prompt_claim(self):
         with metadata_pointing_at("[project]\nname = \"lava\"\n"):
-            prompt = self.loop._system_prompt(self.ctx)
+            prompt = self.loop._system_prompt(self.ctx, "who created you")
         self.assertNotIn("created by", prompt)
 
 

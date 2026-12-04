@@ -1,11 +1,11 @@
-"""Thread-safe pub/sub bus between the voice loop and the web UI.
+"""Thread-safe pub/sub bus between the agent's worker threads and the
+web UI.
 
-The voice agents run a *blocking* loop on the main thread (mic -> VAD ->
-STT -> engine -> TTS). The web server runs asyncio in its own thread.
-``EventBus`` bridges the two:
+``ask`` runs on a worker thread (tools → trace → answer) while the web
+server runs asyncio in its own thread. ``EventBus`` bridges the two:
 
-* ``publish()`` may be called from ANY thread (the voice loop, the web
-  thread, worker threads, test code);
+* ``publish()`` may be called from ANY thread (a worker, the web
+  thread, test code);
 * if a loop is attached and the publisher is off-loop, the event is
   dispatched onto the loop via ``call_soon_threadsafe`` so subscriber
   callbacks always run on the web thread (safe for ``queue.put_nowait``);
@@ -18,20 +18,17 @@ catch up on the recent conversation: the WS handler replays the
 
 Event vocabulary (all plain dicts, JSON-serialisable):
 
-    {"type": "state",  "state": "listening"|"thinking"|"speaking"|"idle"}
-    {"type": "user",   "text": "...", "via": "voice"|"chat"}  final transcript
+    {"type": "state",  "state": "thinking"}            ask running
+    {"type": "user",   "text": "..."}                   the question asked
     {"type": "agent_progress", "step": n, "text": "..."}   the agentic
-                     loop's live narration — what it's doing now, in its
-                     own words ("Checking the indexed documents…"); the
-                     UI's status line, and the duplex session's spoken
-                     progress while the turn still runs
+                     loop's live narration — what it's doing now, in
+                     its own words ("Checking the indexed documents…"); the
+                     UI's status line
     {"type": "answer", "text": "...", "outcome": "...",
                        "verdict": "SUPPORTED"|...,     judge verdict or None
-                       "citations": ["prices.csv p.3", ...],
-                       "via": "voice"|"chat"}           who asked
+                       "citations": ["prices.csv p.3", ...]}
     {"type": "greeting", "text": "Hi, I'm Lava. ..."}
-    {"type": "interrupted"}                            turn cut by barge-in
-    {"type": "duplex", "mode": "full"}                 duplex mode confirmed
+    {"type": "interrupted"}                            turn cut by the Stop button
     {"type": "upload", "file": "exam.zip", "size": n}  zip stored, not indexed
     {"type": "ingest_start", "file": "exam.zip"}       indexing started
     {"type": "ingest_done", "file": ..., "chunks": n,  indexing finished
@@ -52,10 +49,9 @@ session id whose corpus the event concerns.
 
 Client -> server messages (see server.py): ``{"type": "interrupt"}``,
 ``{"type": "ask", "question": "...", "chat_id": ...}``, ``{"type":
-"duplex", "mode": "full"}``, ``{"type": "ingest", "file": "...",
-"chat_id": ...}``, ``{"type": "delete_source", "file": "...",
-"chat_id": ...}``, ``{"type": "flush_chat", "chat_id": ...}`` and
-``{"type": "ping"}``.
+"ingest", "file": "...", "chat_id": ...}``, ``{"type":
+"delete_source", "file": "...", "chat_id": ...}``, ``{"type":
+"flush_chat", "chat_id": ...}`` and ``{"type": "ping"}``.
 """
 
 from __future__ import annotations
@@ -66,7 +62,7 @@ from collections import deque
 
 # event types replayed to a client that connects mid-session
 REPLAYABLE = frozenset({"greeting", "user", "answer", "interrupted",
-                        "duplex", "ingest_done", "sources_removed",
+                        "ingest_done", "sources_removed",
                         "chat_flushed"})
 
 # hard cap: nobody reads a 1000-field history, and it shares the WS thread

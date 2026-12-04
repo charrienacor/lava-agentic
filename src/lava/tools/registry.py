@@ -1,6 +1,6 @@
 """The tool registry: one envelope, one exec path, every tool.
 
-Everything ``tools-plan.txt`` lists lands here as a ``Tool``:
+Every tool lands here as a ``Tool``:
 
 * a name and a one-line description (what the agent plans against, and
   what the UI's tool trace shows);

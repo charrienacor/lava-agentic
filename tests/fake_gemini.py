@@ -16,6 +16,17 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+class ScriptedHTTPError(Exception):
+    """A scripted failure with a specific HTTP status: the fake answers
+    this code (a plain Exception still means 503). Lets tests exercise
+    the gateway's per-status behavior — a 429's longer backoff, a 400's
+    no-retry fallthrough — against the real wire."""
+
+    def __init__(self, code: int, message: str = "scripted") -> None:
+        super().__init__(f"{code} {message}")
+        self.code = code
+
+
 class FakeGemini:
     """Run on 127.0.0.1:<ephemeral>; ``url_template`` points the
     gateway's ``llm_api_url`` at it."""
@@ -76,7 +87,7 @@ class FakeGemini:
                 except queue.Empty:
                     reply = RuntimeError("no scripted reply")
                 if outer.fail_all or isinstance(reply, Exception):
-                    self.send_response(503)
+                    self.send_response(getattr(reply, "code", 503))
                     self.end_headers()
                     self.wfile.write(b'{"error": "fake is down"}')
                     return

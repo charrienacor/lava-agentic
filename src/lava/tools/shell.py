@@ -1,6 +1,6 @@
 """Shell & processes: bash and serve.
 
-Straight from ``tools-plan.txt``: ``bash`` runs any shell command with a
+``bash`` runs any shell command with a
 ≤300 s ceiling and captured output; ``serve`` is the long-running sibling
 — launch / poll / stop background processes with NO time limit, logs on
 disk (an ``ls``-able trail), and a registry that survives the turn that
@@ -8,7 +8,7 @@ started it (the user's ``python -m http.server`` must still be up three
 chats later).
 
 Safety posture: this is the plan's documented escape hatch — any CLI
-tool, on purpose, on the appliance's own box, reached over the LAN from
+tool, on purpose, on the host's own box, reached over the LAN from
 the owner's browser. The guard rails are timeouts, output caps and
 cancel; a malicious command is the user's own command. Output is capped
 twice over: what returns inline, and the whole log that result_read

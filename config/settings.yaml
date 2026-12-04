@@ -10,9 +10,10 @@
 #
 # The reader: PyYAML when the host has it, else lava's built-in reader
 # for the subset this file uses — nested maps (2-space indents),
-# scalars, quoted strings, block lists ("- item"), block scalars (|).
-# No flow style ({...} / [...]), no anchors, no multi-line plain
-# scalars; the loader names the line that breaks the subset.
+# scalars, quoted strings, block lists ("- item" and "- key: value"),
+# flat flow lists ("[a, b]"), block scalars (|). No flow maps ({...}),
+# no anchors, no multi-line plain scalars; the loader names the line
+# that breaks the subset.
 
 llm:
   # The fallback CHAIN, tried in order until one answers (the Gemini
@@ -23,15 +24,26 @@ llm:
     - gemini-3.5-flash-lite     # fastest + cheapest: the everyday turns
     - gemini-4-hydrogen         # stronger, agentic: takes over on failure
     - gemini-3.8-flash          # the stable last resort (2.5-pro's heir)
+    - gemini-3.6-flash          # capacity alternates: the free tier 503s
+    - gemini-3.7-flash          # come in waves — a wider chain means one
+                                # model of the five is usually answering
   # The VISION chain — what view_image asks about an image (same chain
-  # mechanics, models that take images inline). These three take
-  # images; trim or reorder them for a vision-limited host. The whole
-  # chain overrides from the environment with LAVA_VLM_MODELS="a, b".
-  # Empty or absent: vision rides the llm.models chain above.
-  vlm_models:
-    - gemini-3.5-flash-lite
-    - gemini-4-hydrogen
-    - gemini-3.8-flash
+  # mechanics, models that take images inline). Left EMPTY here on
+  # purpose: vision rides the llm.models chain above (all three of
+  # those models take images), so the chain is written ONCE — a model
+  # swapped in llm.models is swapped for vision too, with no second
+  # copy of the list to keep in step. Set an explicit vlm_models list
+  # here ONLY for a host whose vision options differ from its text
+  # chain (a vision-limited host); the whole chain also overrides from
+  # the environment with LAVA_VLM_MODELS="a, b".
+  vlm_models: []
+  # thinking tokens share the output budget and dominate per-call
+  # latency; a CAP bounds them (live-measured: a small cut on one call,
+  # ~40% off every LLM call in a turn). 0 is rejected by these models
+  # (INVALID_ARGUMENT) — the code sends max(1, cap) and only when set.
+  # Delete the line (or LAVA_LLM_THINKING_BUDGET=off) for the model's
+  # own default behavior.
+  thinking_budget: 512
   temperature: 0.02                        # near-deterministic: the agent
                                            # plans tool calls, and plans
                                            # must be reproducible
@@ -41,25 +53,154 @@ search:
   tavily_url: https://api.tavily.com/search
   ddg_url: https://html.duckduckgo.com/html/
   news_url: https://news.google.com/rss/search
+  # the news chain's SECOND engine — Google News RSS answers with
+  # news.google.com redirector links whose target is computed
+  # client-side (a stdlib fetch gets a 610KB JS shell, no text); Bing
+  # News RSS answers with apiclick.aspx links urllib follows to the
+  # REAL article. When Google's links go JS-only, Bing keeps a
+  # fetchable answer on the board.
+  bing_news_url: https://www.bing.com/news/search
+  # WHO the requests SAY they are — the fallback engines' identity, as
+  # data. The User-Agent was once pinned to one Chrome build in the
+  # Python: a build hard-coded today is a 403 in a year, and fixing it
+  # meant a code release — here it is an edit (keep it a real browser's
+  # string; some engines serve a 403 page to a UA they don't recognize,
+  # and the search tool has no way to tell that from a bad query). The
+  # Accept-Language rides the same requests. These keys apply to every
+  # request the search/fetch path makes EXCEPT Tavily's API call (an
+  # authenticated POST with its own headers).
+  user_agent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+  accept_language: 'en-US,en;q=0.9'
+  # WHERE the fallback engines search from — the region, as data. The
+  # keys are the engines' own parameter names, one line per engine:
+  # DuckDuckGo's kl (region-dialect, "us-en"), and Google News RSS's
+  # hl/gl/ceid (interface language / geography / edition — the three
+  # that pick which country's edition answers). A host in another
+  # region edits HERE and the fallbacks search its edition instead of
+  # the US one; the values must stay consistent as a set (an edition
+  # with a language the interface doesn't speak is a 0-result query),
+  # and Tavily's region is its own account setting, not this file's.
+  ddg_kl: us-en
+  news_hl: en-US
+  news_gl: US
+  news_ceid: US:en
   time_ranges:               # Tavily's news vocabulary
     - day
     - week
     - month
+  stale_after_days: 7       # rule 5's enforcement window: dated evidence
+                             # older than this, for an ask whose fact MOVES,
+                             # is labeled stale and its verdict capped at
+                             # PARTIAL — matching the news engine's week
+                             # default, so the composer and the engine
+                             # agree on what "current" means. A stable
+                             # fact never trips it; edit here, not Python.
+  weak_hosts:                # USER-GENERATED content is not a source for
+                             # facts: a social post quoting a price is a
+                             # rumor with a screenshot. Results from these
+                             # hosts are DROPPED when the same search also
+                             # returns editorial/official pages (kept when
+                             # they are all there is — degraded, honest).
+                             # DATA like every list here; edit, never code.
+    - facebook.com
+    - facebook.de
+    - fb.watch
+    - x.com
+    - twitter.com
+    - tiktok.com
+    - instagram.com
+    - threads.net
+    - pinterest.com
+    - quora.com
+    - reddit.com
+    - youtube.com
+  exclude_domains: []        # the BANNED list — results from these hosts
+                             # are dropped UNCONDITIONALLY (unlike
+                             # weak_hosts above, which yields when it is
+                             # all there is): an excluded domain never
+                             # reaches an answer, full stop. Subdomains
+                             # match (banning example.com bans
+                             # www.example.com and shop.example.com).
+                             # Empty by default — ban nothing until you
+                             # say so; add one host per line, e.g.:
+                             #   - spammy-aggregator.example
+                             #   - contentfarm.example
 
-voice:
-  # ASR is CLOUD-ONLY: nothing downloads, nothing loads locally.
-  # GROQ_API_KEY (Groq's hosted Whisper large-v3-turbo) is the first
-  # choice, GEMINI_API_KEY (the same Gemini the planner uses) the
-  # fallback — both keys live in .env, never here. asr_provider pins
-  # one ("groq" or "gemini"); "auto" picks by which key is present.
-  asr_provider: auto                  # groq | gemini | auto (by key)
-  asr_model: whisper-large-v3-turbo   # Groq's hosted Whisper Turbo
-  asr_url: https://api.groq.com/openai/v1/audio/transcriptions
-  asr_gemini_model: gemini-2.5-flash  # the Gemini fallback's model
-  asr_gemini_url: https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent
-  vad_model: silero_vad                # Silero VAD (local, ~2 MB onnx)
-  piper_voice: en_US-hfc_female        # Piper voice family
-  piper_quality: medium                # .onnx quality tier
+# Gate 1's web-row vocabulary — DATA, not code: the phrases that mark an
+# ask as web-bound, and the subset that marks a CHANGING fact (price,
+# version, who-holds-what, policy — the dated news engine; everything
+# else is a stable fact, the undated web engine). The loader validates
+# both keys at boot; edit the lists here, never the Python.
+triage:
+  web_markers:               # an ask carrying these is a web ask (unless
+                             # Gate 1 row two says internal — the corpus
+                             # wins over a recency marker)
+    - latest
+    - news
+    - today
+    - this week
+    - this month
+    - current price
+    - stock price
+    - released
+    - release date
+    - version
+    - who won
+    - breaking
+    - announce
+    - right now
+    - currently
+    - current
+    - as of
+    - at the moment
+    - this year
+    - this quarter
+    - search the web
+    - google
+    - look up
+    - what happened
+  news_markers:              # the CHANGING subset: results carry a date
+    - latest
+    - news
+    - today
+    - this week
+    - this month
+    - breaking
+    - who won
+    - what happened
+    - announce
+    - right now
+    - currently
+    - current
+    - current price
+    - stock price
+    - current version
+    - as of
+    - at the moment
+    - this year
+    - this quarter
+  primary_url_patterns:      # rule 3's url signals, DATA like the markers:
+                             # the paths and hosts where the ISSUING BODY
+                             # publishes the fact itself — the official docs,
+                             # the release notes, the filing, the press
+                             # release. A blog summarizing it is none of
+                             # these; the source that created the fact is
+                             # the one that knows when it changed. Each entry
+                             # is a regex fragment; the fetch list prefers a
+                             # page matching one over an aggregator's, and an
+                             # answer resting on a non-matching page is
+                             # labeled secondary. Edit the patterns here,
+                             # never the Python.
+    - '(?:^|//|/|\.)docs\.'
+    - '/releases?/'
+    - '/changelog'
+    - '/press(?:-release)?s?/'
+    - '/announcements?/'
+    - '/news/'
+    - '/newsroom/'
+    - '/security-advis'
+    - 'filings?\.sec\.gov'
+    - '/Archives/edgar'
 
 # MCP — external tool servers the agent can call (Model Context
 # Protocol, stdio transport; see lava/tools/mcp.py). Each entry is

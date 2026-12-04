@@ -22,7 +22,7 @@ process, a reader thread per server, requests matched by id with a
 deadline. A server that hangs times out; one that dies reports its
 death as a failed tool result; a misconfigured entry is skipped at
 boot with a log line — an optional extension never bricks the
-appliance.
+app.
 
 Everything here degrades honestly: no servers configured means no
 MCP tools registered (``mcp_list`` reports none, nothing else exists).

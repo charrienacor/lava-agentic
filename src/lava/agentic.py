@@ -22,9 +22,7 @@ one decision CONCURRENTLY (declared order preserved in the
 observations, the citations and the trace), while a call that needs
 another's result is issued after the observation it reads. The
 thought is lava's live narration: it rides the ``agent_progress``
-event (the UI's status line) and — on a duplex voice session — is
-SPOKEN while the turn still runs ("Checking the indexed documents…"),
-rate-limited so the voice stays a companion, not a commentator.
+event (the UI's status line).
 
 Every step is validated against the tool registry before it can run
 (a hallucinated tool or parameter becomes an observation the loop
@@ -34,21 +32,31 @@ gateway down mid-loop or steps exhausted → the extractive composer
 builds the answer from the trace that DID run. A turn that can
 neither finish nor fail is cut by the step/wall-clock guardrails.
 
-Voice belongs here too, not as an afterthought: the loop checks the
-turn's cancel event before every gateway call and every tool call
-(a barge-in must cut the THINKING, not just the speaking), and the
+Interruption belongs here too, not as an afterthought: the loop checks
+the turn's cancel event before every gateway call and every tool call
+(a Stop must cut the THINKING, not just the tail), and the
 observations it builds are the same text the answer cites from.
+
+And the window is ENGINEERED, not endured: the opening conversation
+rides graduated (recent turns whole, older answers folded to digests —
+``_open_messages``), and past 95% of the working-set budget the loop
+folds its own oldest observations into store-backed one-liners
+(``_fold_for_window``) — the full texts live behind the same
+``result_read`` paging the oversized tool results use, so the window
+is managed by code that moves data out of it, never by hope that it
+holds.
 """
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 import threading
 import time
 from pathlib import Path
 
-from lava.about import author
+from lava.about import author, identity_ask
 from lava.answer.citations import keep_cited
 from lava.config import load_prompts
 from lava.llm import LLMUnavailable
@@ -70,12 +78,63 @@ _MAX_BATCH_CALLS = 3      # one decision's concurrent calls — more is a
 _MAX_BATCH_OBS_CHARS = _MAX_OBS_CHARS * 2   # a batch block's total cap
 _CONTEXT_PRESSURE = 0.8    # the working set's fill that warns once:
 #                          # notes go down BEFORE the boundary bites
+_COMPACT_PRESSURE = 0.95   # the fill where the code stops advising and
+#                          # folds — the window is managed, not hoped at
+_COMPACT_RELIEF = 0.8      # fold until the set (with the incoming
+#                          # observation) is back under the warn line
+_COMPACT_KEEP_OBS = 2      # newest observations that stay verbatim —
+#                          # the loop's freshest evidence, and the
+#                          # incoming one counts first among them
 _ECHO_CHARS = 800          # the decision echo's cap (a working-set cost)
+# the opening set is graduated, not raw: recent turns verbatim (a
+# follow-up resolves from them), older ones as digests — the question
+# always whole, the answer folded
+_HISTORY_VERBATIM = 4
+_HISTORY_DIGEST_CHARS = 240
 
-_PRESSURE_LINE = ("CONTEXT %d%% FULL — persist now: note_write the "
-                  "load-bearing findings (numbers, paths, decisions, "
-                  "what's left); oversized results stay readable behind "
-                  "result_read/result_grep; context_status reports the fill.")
+# the loop's words are prompts.yaml's — nudges, the context counsel,
+# the fold notice, the bash-refusal sentence — read here per use (the
+# file is mtime-cached, so a read is a stat and a dict hit). The
+# mechanism around them stays code: the "OBSERVATION — " envelope the
+# fold detector pattern-matches, the echo JSON, the store pointers.
+# Words here, structure there — the split every prompt keeps.
+
+
+def _nudge_json() -> str:
+    """What the loop replies when a model reply was not one JSON
+    object (prompts.yaml ``agentic_nudge_json``): the protocol
+    restated as an instruction — tone from the file, the JSON shapes
+    part of what it teaches."""
+    return load_prompts()["agentic_nudge_json"]
+
+
+def _nudge_final() -> str:
+    """What the loop says when the steps ran out and the answer must
+    be forced anyway (prompts.yaml ``agentic_nudge_final``)."""
+    return load_prompts()["agentic_nudge_final"]
+
+
+def _pressure_line(percent: int) -> str:
+    """The 80% context counsel, one line appended to an observation
+    (prompts.yaml ``agentic_context_pressure``; {percent} filled by
+    replace — a reworded template's stray brace must never crash a
+    turn on its own words)."""
+    return (load_prompts()["agentic_context_pressure"]
+            .replace("{percent}", str(percent)))
+
+
+def _folded_notice() -> str:
+    """The 95% fold notice, appended to the observation that crossed
+    the boundary (prompts.yaml ``agentic_context_folded``): what the
+    code did, told to the model that has to keep working in it."""
+    return load_prompts()["agentic_context_folded"]
+
+
+def _bash_refusal() -> str:
+    """The refusal's SENTENCE (prompts.yaml ``agentic_bash_refusal``)
+    — the "OBSERVATION — bash REFUSED: " envelope is the loop's like
+    every observation's; the sentence is the tone, so the file's."""
+    return load_prompts()["agentic_bash_refusal"]
 
 
 def _working_set_chars(messages: list[dict], incoming: str) -> int:
@@ -85,6 +144,64 @@ def _working_set_chars(messages: list[dict], incoming: str) -> int:
     is watching it."""
     return (sum(len(m.get("text") or "") for m in messages)
             + len(incoming) + _ECHO_CHARS)
+
+
+def _fold_for_window(messages: list[dict], ctx,
+                      incoming_len: int) -> int:
+    """Fold the oldest working-set entries into one-liners until the
+    set fits — the 95% boundary's mechanical half.
+
+    The 80% pressure line is COUNSEL ("note_write the findings");
+    this is the code that acts when counsel is not enough: the oldest
+    observation messages fold into a one-line summary whose FULL text
+    goes into the turn's ResultStore — the same store, the same
+    ``result_read`` paging, the oversized tool results already use —
+    and the oldest decision echoes fold to their act line. The
+    newest ``_COMPACT_KEEP_OBS`` observations (the incoming one
+    counts as the first) stay verbatim: the loop's freshest evidence
+    is the last thing the window should lose. Folding stops at the
+    relief line — the set, incoming observation and echo cap counted,
+    back under 80% — or when nothing foldable remains (a window whose
+    two newest observations already fill it folds what it can and
+    says nothing was lost, because the store holds it). Returns how
+    many entries folded (0: nothing foldable, or nothing needed)."""
+    target = ctx.budget_chars * _COMPACT_RELIEF - incoming_len - _ECHO_CHARS
+
+    def payload() -> int:
+        return sum(len(m.get("text") or "") for m in messages)
+
+    # foldable, oldest first: the observations not among the newest
+    # kept, and the decision echoes. An already-folded line starts
+    # "[folded", so neither matcher ever picks it up twice.
+    obs_idx = [i for i, m in enumerate(messages)
+               if m.get("role") == "user"
+               and str(m.get("text") or "").startswith("OBSERVATION — ")]
+    keep = set(obs_idx[-(_COMPACT_KEEP_OBS - 1):]) if _COMPACT_KEEP_OBS > 1 \
+        else set()
+    echo_idx = [i for i, m in enumerate(messages)
+                if m.get("role") == "assistant"
+                and str(m.get("text") or "").startswith('{"')]
+    foldable = sorted((set(obs_idx) - keep) | set(echo_idx))
+    folded = 0
+    for i in foldable:
+        if payload() <= target:
+            break
+        m = messages[i]
+        full = str(m.get("text") or "")
+        if m["role"] == "user":
+            # an observation: the store pages the whole thing back
+            rid = ctx.results.put(full)
+            new_text = (f"[folded observation — result_read {rid} "
+                        f"pages the full text back] {full[:100]}…")
+        else:
+            # a decision echo: the act line, thought's head kept
+            new_text = f"[folded act] {full[:90]}…"
+        if len(new_text) >= len(full):
+            continue          # a fold must pay for itself: never grow
+            #                   # the window to shrink it
+        m["text"] = new_text
+        folded += 1
+    return folded
 _MAX_STEPS_DEFAULT = 10
 _UNPARSEABLE_LIMIT = 2    # two bad replies in a row: stop nudging
 # THINKING SHARES THIS BUDGET (Gemini 3.x/4.x think before they write —
@@ -97,14 +214,26 @@ _MAX_GATEWAY_TOKENS = 8192
 # post-generation check keeps only the ones that resolve
 _CITE_RE = re.compile(r"\s*\[(\d{1,2})\]")
 
-_NUDGE_JSON = (
-    'That reply was not a single JSON object. Reply with exactly ONE '
-    'JSON object and nothing else: {"thought": …, "tool": …, "args": …} '
-    'to act, or {"answer": …} to respond.')
-_NUDGE_FINAL = (
-    'No more tool steps are available. Reply now with {"answer": …} '
-    'using what the observations gave you; if something could not be '
-    'done, say so in the answer.')
+
+def _clock_line() -> str:
+    """The CURRENT CLOCK the system prompt ends on — the recency
+    discipline's one missing fact, restated per turn.
+
+    The prompt tells the model HOW to date evidence (the page's own
+    date, the primary source, undated is not current) but never WHEN
+    now is, so "is this figure current?" and "what's today" resolved
+    against training time — wrong by months, by construction. The fact
+    is the host's own clock, the machine the person is
+    actually talking to, read fresh on every call (``_system_prompt``
+    rebuilds the line each ask; a boot-time stamp would freeze and
+    silently age on a long-running server — the exact failure the
+    clock exists to prevent). Local time with its UTC offset, no
+    timezone guessing: the host's own zone is the truth available.
+    Words from prompts.yaml (``agentic_now_line``), the date from
+    the host — the words/facts split every prompt here keeps."""
+    stamp = datetime.datetime.now().astimezone().strftime(
+        "%A %Y-%m-%d %H:%M UTC%z")
+    return load_prompts()["agentic_now_line"].replace("{now}", stamp)
 
 
 class AgenticLoop:
@@ -128,7 +257,7 @@ class AgenticLoop:
     def run(self, question: str, ctx, cancel) -> dict:
         """Work ``question`` to an answer event.
 
-        Raises ``InterruptedError`` (the turn was barged into) and
+        Raises ``InterruptedError`` (the turn was stopped) and
         ``LLMUnavailable`` when the gateway dies BEFORE anything ran
         (the caller then falls back to the deterministic planner; a
         mid-loop death degrades to the extractive composer instead —
@@ -136,7 +265,7 @@ class AgenticLoop:
         """
         agent = self.agent
         gateway = agent.gateway
-        system = self._system_prompt(ctx)
+        system = self._system_prompt(ctx, question)
         messages = self._open_messages(question, ctx)
         trace: list[dict] = []
         results: dict = {}
@@ -155,7 +284,8 @@ class AgenticLoop:
                 break
             try:
                 text = gateway.chat(messages, system=system,
-                                    max_tokens=_MAX_GATEWAY_TOKENS)
+                                    max_tokens=_MAX_GATEWAY_TOKENS,
+                                    json_mode=True)
             except LLMUnavailable as exc:
                 if not trace:
                     raise              # nothing done yet: rules take over
@@ -170,9 +300,16 @@ class AgenticLoop:
                     break
                 messages.append({"role": "assistant",
                                   "text": (text or "")[:400]})
-                messages.append({"role": "user", "text": _NUDGE_JSON})
+                messages.append({"role": "user", "text": _nudge_json()})
                 continue
             unparseable = 0
+            # the seam that matters: a decision that arrived AFTER a
+            # preemption must not act — the gateway call was already in
+            # flight when the cancel fired, and answering (or running a
+            # tool) now would let a superseded turn speak over its
+            # successor
+            if cancel.is_set():
+                raise InterruptedError()
             if "answer" in decision:
                 return self._answer_event(decision["answer"], trace,
                                            citations)
@@ -220,21 +357,31 @@ class AgenticLoop:
                     observation = self._observation(tool, result,
                                                     citations)
                 echo = {"thought": thought, "tool": tool, "args": args}
-            # -- context pressure: the boundary, announced ----------- #
-            # Discipline: the working set crossing the budget is where
-            # context gets lost — so the loop is TOLD, once per turn,
-            # to persist its load-bearing findings before it bites
-            # (notes survive the window; the store keeps every
-            # oversized result behind result_read). A nag loop would
-            # burn the very context it is warning about.
+            # -- context pressure: counsel at 80%, folding at 95% -- #
+            # Discipline, graduated: at 80% the working set crossing
+            # the budget is ANNOUNCED, once per turn — persist the
+            # load-bearing findings (notes survive the window; the
+            # store keeps every oversized result behind result_read;
+            # a nag loop would burn the very context it warns about).
+            # At 95% the warning stops being advice and the CODE acts:
+            # the oldest observations fold into store-backed
+            # one-liners — the same result_read paging oversized
+            # results use — so the window is managed mechanically,
+            # never trusted to hold.
             working = _working_set_chars(messages, observation)
             if not context_warned and \
                     working > ctx.budget_chars * _CONTEXT_PRESSURE:
                 context_warned = True
                 observation = (
                     observation + "\n"
-                    + _PRESSURE_LINE % round(
-                        100 * working / ctx.budget_chars)).rstrip()
+                    + _pressure_line(round(
+                        100 * working / ctx.budget_chars))).rstrip()
+            if working > ctx.budget_chars * _COMPACT_PRESSURE:
+                folded = _fold_for_window(messages, ctx,
+                                          len(observation))
+                if folded:
+                    observation = (
+                        observation + "\n" + _folded_notice()).rstrip()
             messages.append({
                 "role": "assistant",
                 "text": json.dumps(echo, ensure_ascii=False)[:800]})
@@ -244,11 +391,12 @@ class AgenticLoop:
         #    one forced answer, else the extractive composer -------- #
         if cancel.is_set():
             raise InterruptedError("turn interrupted")
-        messages.append({"role": "user", "text": _NUDGE_FINAL})
+        messages.append({"role": "user", "text": _nudge_final()})
         death: LLMUnavailable | None = None
         try:
             text = gateway.chat(messages, system=system,
-                                max_tokens=_MAX_GATEWAY_TOKENS)
+                                max_tokens=_MAX_GATEWAY_TOKENS,
+                                json_mode=True)
             decision = self._parse(text)
             if decision is not None and \
                     str(decision.get("answer") or "").strip():
@@ -271,7 +419,7 @@ class AgenticLoop:
         to — never a crash, and never a batch-killer: the other calls
         still run); a clean run returns the ``Agent._call`` result
         (live events + trace + elapsed). Raises ``InterruptedError``
-        when the turn was barged into."""
+        when the turn was stopped."""
         validated, err = self.agent.registry.validate(tool, args)
         if err:
             log.info("agentic step dropped: %s (%s)", tool, err)
@@ -280,14 +428,12 @@ class AgenticLoop:
         if tool == "bash" and _is_unsafe(str(validated.get("command")
                                              or "")):
             # the same denylist the deterministic planner applies —
-            # the loop must never be the way around it
+            # the loop must never be the way around it. The sentence
+            # is prompts.yaml's (agentic_bash_refusal); the envelope
+            # is the loop's, like every observation's
             log.info("agentic step refused (unsafe command)")
-            return None, (
-                "OBSERVATION — bash REFUSED: that command can break "
-                "the host (destructive system command), so this "
-                "pipeline will not run it. Everything else in the "
-                "shell is fair game — build, convert, compute, "
-                "inspect. Answer without it, or use a safe command.")
+            return None, ("OBSERVATION — bash REFUSED: "
+                          + _bash_refusal())
         if cancel.is_set():
             raise InterruptedError("turn interrupted")
         return self.agent._call(ctx, seq, tool, validated, trace), ""
@@ -303,7 +449,7 @@ class AgenticLoop:
         events stay honest, the shipped trace stays deterministic);
         observations, citations and result bookkeeping assemble in
         declared order too, so [n] numbering is stable. A worker that
-        raised (a barge-in) re-raises after the join."""
+        raised (a Stop cutting a tool) re-raises after the join."""
         specs = [(str(call.get("tool") or "").strip(),
                   call.get("args") if isinstance(call.get("args"), dict)
                   else {}) for call in batch[:_MAX_BATCH_CALLS]]
@@ -334,7 +480,7 @@ class AgenticLoop:
         blocks: list[str] = []
         for i, (tool, _args) in enumerate(specs):
             if raised[i] is not None:
-                raise raised[i]              # the barge-in, surfaced
+                raise raised[i]              # the interrupt, surfaced
             result, failure = runs[i]
             if failure:
                 blocks.append(failure)       # contained, observed, moved on
@@ -351,17 +497,30 @@ class AgenticLoop:
     # the prompt                                                          #
     # ------------------------------------------------------------------ #
 
-    def _system_prompt(self, ctx) -> str:
+    def _system_prompt(self, ctx, question: str = "") -> str:
         """The persona + protocol prompt, plus THIS agent's tool
         catalog and this chat's sources — everything the loop needs to
         choose a tool by intent rather than by name.
 
-        The persona's one runtime fact rides along too: who created
-        lava, read from the package's own metadata (``lava.about`` —
-        pyproject.toml is the single source of truth). Without it the
-        loop would answer "who created you" from nothing at all; with
-        it the fact the loop states is the metadata's, never a
-        hardcoded name — and no metadata means no line, not a guess."""
+        The persona's one runtime fact rides along too, but only when
+        THIS ask is about lava itself (``about.identity_ask`` — "who
+        created you"): who made lava, read from the package's own
+        metadata (``lava.about`` — pyproject.toml is the single source
+        of truth), never a hardcoded name, and no metadata means no
+        line, not a guess. On every other turn the fact stays OUT of
+        the model's context — an always-on name gets volunteered at
+        every hello ("Hi, I'm lava, created by …" to someone who only
+        said hi), so the name is not there to volunteer: asked, it is
+        stated; greeted, it is not.
+
+        The clock rides EVERY turn, unasked (``_clock_line``) — unlike
+        the identity fact, "now" is load-bearing for every recency
+        judgement and the ask that needs it does not always say so (a
+        bare "is this still the price?" carries no marker): the
+        persona's other runtime fact, the one the recency discipline
+        could not work without. Read fresh per call, not boot time — a
+        long-running server must not carry yesterday's clock.
+        """
         catalog = []
         for schema in self.agent.registry.schemas():
             params = ", ".join(_param_line(p) for p in schema["params"]) \
@@ -379,25 +538,43 @@ class AgenticLoop:
                 f"invent a path: a name from this list, or local_search")
         else:
             source_line = "none indexed yet"
-        made_by = author()
-        if made_by:
-            source_line += (f"; you were created by {made_by} — that is "
-                            f"the fact to state when asked who made or "
-                            f"created you")
+        made_by = author() if identity_ask(question) else ""
+        identity_line = (f"\n\nYou were created by {made_by} — that is "
+                         f"the fact to state when asked who made or "
+                         f"created you.") if made_by else ""
         return (f"{self.system_prompt}\n\n"
                 f"Tool catalog:\n" + "\n".join(catalog) +
-                f"\n\nThis chat's indexed sources: {source_line}.")
+                f"\n\nThis chat's indexed sources: {source_line}."
+                + identity_line
+                + "\n\n" + _clock_line())
 
     def _open_messages(self, question: str, ctx) -> list[dict]:
         """The conversation before this ask — the part that makes
-        follow-ups and references resolve — then this turn's request."""
+        follow-ups and references resolve — then this turn's request.
+
+        Graduated, not raw: the last ``_HISTORY_VERBATIM`` turns ride
+        verbatim (a follow-up resolves from them), the older ones as
+        digests — the QUESTION always whole (a reference resolves
+        from the ask; folding a question breaks the very thing
+        history is for), the ANSWER folded to a digest with its marker
+        said. Twelve turns of whole answers is a window spent before
+        the work starts; twelve digests plus four whole turns is a
+        window that still remembers everything that was ASKED and the
+        gist of everything that was answered."""
         messages: list[dict] = []
         history = self.agent.history
         if history is not None:
-            for turn in history.recent(ctx.chat_id, 12):
+            turns = [turn for turn in history.recent(ctx.chat_id, 12)
+                     if str(turn.get("text") or "").strip()]
+            digest_from = max(0, len(turns) - _HISTORY_VERBATIM)
+            for i, turn in enumerate(turns):
                 role = "assistant" if turn.get("role") == "assistant" \
                     else "user"
                 text = str(turn.get("text") or "").strip()
+                if i < digest_from and role == "assistant" and \
+                        len(text) > _HISTORY_DIGEST_CHARS:
+                    text = (text[:_HISTORY_DIGEST_CHARS].rstrip()
+                            + " …[folded for the window]")
                 if text:
                     messages.append({"role": role, "text": text})
         messages.append({"role": "user",
@@ -458,7 +635,7 @@ class AgenticLoop:
                      "cites", unused)
         return {"type": "answer", "text": answer, "outcome": "ANSWERED",
                 "verdict": None, "citations": citations,
-                "tools": trace, "via": "chat"}
+                "tools": trace}
 
     def _degrade(self, question: str, ctx, trace: list, results: dict,
                  failure: LLMUnavailable | None = None) -> dict:
@@ -475,11 +652,19 @@ class AgenticLoop:
         if not trace:
             raise LLMUnavailable("the agentic loop produced nothing usable")
         from lava.agent import (_is_corpus_gap, _llm_down_answer,
-                                compose_answer)
+                                _web_down_answer, compose_answer)
         answer = compose_answer(question, ctx, trace, self.agent, results)
         answer.setdefault("citations", [])
         if failure is not None and _is_corpus_gap(answer):
             answer = _llm_down_answer(answer, failure)
+        elif failure is not None and \
+                answer.get("outcome") == "WEB_ANSWERED" and \
+                not any(t.get("name") == "fetch_content" for t in trace):
+            # a web turn the service died on BEFORE any page was read:
+            # the composer's concession would claim the leads were
+            # unfetchable — a lie (nothing was attempted). Name the
+            # service failure instead; ERROR keeps it out of the replay
+            answer = _web_down_answer(answer, failure, results)
         return answer
 
     # ------------------------------------------------------------------ #
@@ -573,7 +758,7 @@ def _validate_citations(text: str, citations: list) -> tuple[str, int]:
     before the answer ships. Returns (clean_text, dropped_count).
 
     What this deliberately does NOT do: detect an uncited factual
-    CLAIM (that needs a judge model this $0 appliance will not call).
+    CLAIM (that needs a judge model this $0 assistant will not call).
     The extractive offline composer needs neither check — its every
     sentence is a sentence from a retrieved hit, by construction."""
     if not _CITE_RE.search(text):

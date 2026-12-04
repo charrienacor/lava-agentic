@@ -105,7 +105,7 @@ class ConversationHistory:
         self.add("assistant", text, scope, outcome)
 
     def mark_interrupted(self, scope: str | None = None) -> None:
-        """The turn was cut (barge-in / Stop): the next plan knows the
+        """The turn was cut by Stop: the next plan knows the
         previous ask started but never finished."""
         self.add("assistant", "(the previous turn was interrupted)",
                  scope, outcome="INTERRUPTED")

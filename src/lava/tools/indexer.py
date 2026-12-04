@@ -1,8 +1,8 @@
 """Internal documents: index_documents and local_search.
 
-The workhorse pair of ``tools-plan.txt``: "ingest/reindex local files
-into the search index" and "BM25 + dense retrieval over the in-house
-corpus". One index per chat scope (the web UI's chat-scoped corpora, see
+The workhorse pair: index_documents ingests/reindexes local files into
+the search index; local_search is BM25 + dense retrieval over the
+in-house corpus. One index per chat scope (the web UI's chat-scoped corpora, see
 lava/web/server.py), persisted under ``index/``:
 
     manifest.json    files, per-file chunk/placeholder counts, mtimes
@@ -323,8 +323,14 @@ class Index:
     # -- retrieval ----------------------------------------------------- #
 
     def file_summary(self) -> list[dict]:
+        # `kind` rides along: the Sources panel keys the row's icon and
+        # its ready/failed state off the FORMAT (an image indexes as a
+        # deliberate placeholder — the vision model reads it on demand —
+        # so "placeholders=1" is not a failure for it, unlike a corrupt
+        # document)
         return [{"file": f["file"], "chunks": f.get("chunks", 0),
-                 "placeholders": f.get("placeholders", 0)}
+                 "placeholders": f.get("placeholders", 0),
+                 "kind": f.get("kind", "")}
                 for f in self.manifest.get("files", [])]
 
     def stats(self) -> dict:
@@ -461,7 +467,7 @@ def corpus_vocabulary(ctx) -> set[str]:
 
     A question word that appears in a document's title or heading is
     the corpus's own sense of it — the strongest disambiguation signal
-    a $0 appliance has (no embeddings API, no semantics: exact forms).
+    a $0 assistant has (no embeddings API, no semantics: exact forms).
     Degrades to an empty set (nothing indexed, index unreadable, no
     corpus wired): anchoring keeps the question's own words then.
     """

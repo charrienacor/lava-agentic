@@ -2,7 +2,7 @@
 
 Why hand-rolled: the toolkit spec gives PDF the richest native treatment
 (``read_file`` with text / tables / images modes, indexing, web fetch)
-and the whole appliance is stdlib-only — pulling in pdfminer/pypdf would
+and the whole codebase is stdlib-only — pulling in pdfminer/pypdf would
 break the $0/offline story the web server set. So this module implements
 the subset that covers real-world exam/class documents:
 
@@ -35,7 +35,7 @@ import struct
 import zlib
 from pathlib import Path
 
-from lava.utils import get_logger
+from lava.utils import MATH_RANGES, get_logger
 
 log = get_logger("lava.pdf")
 
@@ -843,19 +843,12 @@ def _emit(pieces, raw: bytes, font, x: float, y: float, size: float) -> None:
 # sub-subscript, arrive in reading order even though their baselines
 # differ. Rebuilding those runs by x position alone scrambles them, so
 # equation rows are recognised and their fragments are re-emitted in
-# content order. Prose and tables keep the geometric x order.
-_MATH_RANGES = (
-    (0x0370, 0x03FF),       # Greek
-    (0x1F00, 0x1FFF),       # Greek extended
-    (0x2032, 0x2037),       # primes
-    (0x2100, 0x214F),       # letterlike symbols
-    (0x2190, 0x21FF),       # arrows
-    (0x2200, 0x22FF),       # mathematical operators
-    (0x27C0, 0x27EF),       # miscellaneous mathematical symbols-A
-    (0x2980, 0x2AFF),       # miscellaneous mathematical symbols-B
-    (0x2B00, 0x2BFF),       # miscellaneous symbols and arrows
-    (0x1D400, 0x1D7FF),     # mathematical alphanumeric symbols
-)
+# content order. Prose and tables keep the geometric x order. The
+# ranges themselves (which characters count as math) are the ONE
+# shared list in lava.utils.MATH_RANGES — the same list the answer
+# composer typesets by, so the reader and the composer can never
+# disagree about what math looks like (the two files once carried
+# byte-identical private copies of it, "kept in sync" by a comment).
 
 # A relation is what makes a row an equation rather than a sentence
 # that merely mentions a variable.
@@ -865,7 +858,7 @@ _MATH_RELATIONS = frozenset("=←→~≈≤≥<>∑∫√")
 def _is_math_text(text: str) -> bool:
     for ch in text:
         point = ord(ch)
-        if any(lo <= point <= hi for lo, hi in _MATH_RANGES):
+        if any(lo <= point <= hi for lo, hi in MATH_RANGES):
             return True
     return False
 

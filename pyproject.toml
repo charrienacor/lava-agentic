@@ -21,7 +21,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "lava"
 version = "0.2.0"
-description = "A full-duplex, tool-using personal assistant with a web console — stdlib-only core, optional voice stack."
+description = "A tool-using personal assistant with a web console — stdlib-only core."
 readme = "README.md"
 authors = [{ name = "Charrie Anne Nacor" }]
 requires-python = ">=3.10"
@@ -33,24 +33,32 @@ dependencies = []
 # falls back to the built-in block-scalar reader (| literal blocks,
 # quoted strings, comments) — enough for the shipped files.
 yaml = ["PyYAML>=6.0"]
-# The voice stack (see src/lava/voice.py): Silero VAD (onnxruntime +
-# numpy), sounddevice for the mic, and the `piper` TTS binary via the
-# official piper-tts wheel — its console script lands in .venv/bin
-# (>=1.3; the newer voices like hfc_female need it — their phoneme
-# maps break the old 1.2.0 standalone). ASR is CLOUD (Groq's Whisper
-# Turbo / Gemini — the keys in .env, stdlib urllib, NOTHING ever
-# downloads; there is deliberately no speech-model dependency here).
-# run.sh installs this extra and points PIPER_DIR / LAVA_VAD_ONNX at
-# the models/ folder; PIPER_BIN overrides. Any missing piece degrades
-# honestly at boot — duplex off, text on.
+
+# The Full-Duplex voice stack (the mic button, ./run.sh's voice
+# server): pipecat carries the transport, Silero VAD, Smart Turn v3
+# and the Groq/Gemini/Piper services; piper-tts is the chat mode's
+# raw PiperVoice. The google/groq/piper extras are the service
+# providers the shipped config/fdx.yaml names; rnnoise is the mic
+# conditioner that config turns on (audio.noise_filter). pipecat is
+# pinned to 1.17.x because the pipeline is written to ITS exact
+# processor APIs (LLMUserAggregatorParams, the turn-stop strategies,
+# PiperTTSService.Settings) — a new minor can move those; bump the
+# pin WITH a code review, not on a whim. piper-tts stays <2: the
+# 1.x line keeps the `piper` module name the fdx code imports (the
+# package renames to piper_tts in 2.0 and drops it).
 voice = [
-    "onnxruntime>=1.17",
-    "numpy>=1.24",
-    "sounddevice>=0.4.6",
-    "piper-tts>=1.3",
+  "pipecat-ai[google,groq,piper,rnnoise]~=1.17.0",
+  "piper-tts>=1.2,<2",
 ]
-all = ["PyYAML>=6.0", "onnxruntime>=1.17", "numpy>=1.24",
-       "sounddevice>=0.4.6", "piper-tts>=1.3"]
+
+# everything the assistant runs: the console's YAML plus the voice
+# stack. ./run.sh installs this extra by default (LAVA_FDX=off falls
+# back to [yaml]).
+all = [
+  "PyYAML>=6.0",
+  "pipecat-ai[google,groq,piper,rnnoise]~=1.17.0",
+  "piper-tts>=1.2,<2",
+]
 
 [project.scripts]
 lava = "lava.cli:main"

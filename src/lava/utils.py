@@ -1,4 +1,4 @@
-"""Small shared helpers (logging, sentence splitting, WAV concat).
+"""Small shared helpers (logging, sentence splitting, ages).
 
 Only what two or more modules need — everything else stays local to its
 module. All stdlib, all cheap.
@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import logging
 import re
-import struct
 import sys
+import time
 
 # a terminator run, with its trailing closing quotes/brackets: where a
 # sentence may cut. A PERIOD BETWEEN DIGITS IS NOT ONE — "3.13.1" and
@@ -24,6 +24,28 @@ STOPWORDS = frozenset(
     "or that the this to was what when where which who why will with you "
     "about into over under does did do can could should would tell me my "
     "our your their there here please many much were".split())
+
+
+# Unicode code-point ranges that make a character "math" — Greek, the
+# operator and arrow blocks, letterlike symbols, the mathematical
+# alphanumerics. Shared by the PDF reader (is this row an equation?)
+# and the answer composer (is this body math, to be typeset?): ONE
+# list, so the reader that accepts an equation and the composer that
+# renders one can never disagree about what math looks like. The two
+# modules once carried identical private copies kept "in sync" by a
+# comment — sync enforced by nobody; this is the enforcement.
+MATH_RANGES = (
+    (0x0370, 0x03FF),       # Greek
+    (0x1F00, 0x1FFF),       # Greek extended
+    (0x2032, 0x2037),       # primes
+    (0x2100, 0x214F),       # letterlike symbols
+    (0x2190, 0x21FF),       # arrows
+    (0x2200, 0x22FF),       # mathematical operators
+    (0x27C0, 0x27EF),       # miscellaneous mathematical symbols-A
+    (0x2980, 0x2AFF),       # miscellaneous mathematical symbols-B
+    (0x2B00, 0x2BFF),       # miscellaneous symbols and arrows
+    (0x1D400, 0x1D7FF),     # mathematical alphanumeric symbols
+)
 
 
 def get_logger(name: str) -> logging.Logger:
@@ -49,15 +71,15 @@ def install_logging(verbose: bool = False) -> None:
 
 
 def split_sentences(text: str) -> list[str]:
-    """Sentence-split for TTS (whole answers must be read aloud).
+    """Sentence-split for TTS and extractive quoting alike.
 
-    The server synthesizes per sentence (see WebServer._synth_all) so a
-    Piper hiccup on one sentence never clips the rest; the browser's
-    system-voice twin chunks the same way (lava.js splitForSystemVoice).
-    A period between digits is a version or a decimal, not a boundary —
-    "Python 3.13.1 is out." stays one sentence, for reading aloud and
-    for extractive quoting alike; a sentence may still END in a number
-    ("…denied 47.") — only digit.digit periods are kept whole.
+    The browser's system-voice fallback chunks answers the same way
+    (lava.js splitForSystemVoice), and the extractive composer quotes
+    by sentence. A period between digits is a version or a decimal,
+    not a boundary — "Python 3.13.1 is out." stays one sentence, for
+    reading aloud and for extractive quoting alike; a sentence may
+    still END in a number ("…denied 47.") — only digit.digit periods
+    are kept whole.
     """
     text = text or ""
     out: list[str] = []
@@ -85,72 +107,49 @@ def content_terms(text: str) -> set[str]:
     return {w for w in words if w not in STOPWORDS and len(w) > 2}
 
 
-def _wav_fmt_fields(wav: bytes) -> tuple[int, int, int, int] | None:
-    """(audioFormat, channels, rate, bits) from a PCM WAV's ``fmt ``
-    chunk, found by WALKING the chunks — never by fixed offsets. A
-    walker survives the layouts real writers emit (a LIST chunk before
-    fmt, a 46-byte fmt with extension bits); fixed offsets read
-    byteRate as audioFormat and call the file garbage (the bug this
-    replaced: every canonical WAV parsed as unusable)."""
-    if len(wav) < 12 or wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
-        return None
-    off, end = 12, len(wav)
-    while off + 8 <= end:
-        cid = wav[off:off + 4]
-        size = struct.unpack_from("<I", wav, off + 4)[0]
-        if cid == b"fmt ":
-            if size < 16 or off + 8 + 16 > end:
-                return None
-            body = off + 8
-            audio_fmt, channels = struct.unpack_from("<HH", wav, body)
-            rate = struct.unpack_from("<I", wav, body + 4)[0]
-            bits = struct.unpack_from("<H", wav, body + 14)[0]
-            return audio_fmt, channels, rate, bits
-        off += 8 + size + (size & 1)
-    return None
+# --------------------------------------------------------------------------- #
+# ages — the recency discipline's arithmetic, in ONE place                   #
+# --------------------------------------------------------------------------- #
+
+def age_seconds(ts: float | None) -> float:
+    """How many seconds old a timestamp is, per the HOST clock — the
+    one "now" that is true for the machine the person is talking
+    to. Clamped at zero: a future stamp (server skew, a mis-parsed
+    date) reads as just-now, never as a negative age — the stated
+    date still ships beside it, so the reader sees what the page
+    claimed either way."""
+    if ts is None:
+        return 0.0
+    return max(0.0, time.time() - float(ts))
 
 
-def concat_wav(wavs: list[bytes]) -> bytes | None:
-    """Concatenate PCM WAV byte strings into one stream.
+def age_words(ts: float | None) -> str:
+    """A timestamp's age in words — "26 hours old", "3 days old",
+    "5 months old", "2 years old" — computed, never judged.
 
-    All parts must share the Piper voice's format (same rate/channels/
-    width — the same synth produced them). Returns None when nothing
-    usable arrives; a first part with a bad header wins the same None:
-    silence is better than garbage on the speaker.
-    """
-    if not wavs:
-        return None
-    head = wavs[0]
-    fmt = _wav_fmt_fields(head)
-    if fmt is None:
-        return None
-    audio_fmt, channels, rate, bits = fmt
-    if audio_fmt != 1 or channels < 1 or rate < 1 or bits not in (8, 16, 24, 32):
-        return None
-    width = bits // 8
+    The recency discipline's rule 5 as a function: an age is clock
+    arithmetic against a parsed date, not something a model infers
+    from a year string (training-era "now" is months wrong by
+    construction). Hours under two days (the unit a same-day fetch
+    cares about), days under three months, months under two years,
+    years beyond — coarse buckets on purpose: the number is a
+    judgement aid, the DATES stay the evidence. None (or a zero)
+    is "" — no date parsed, so no age pretended."""
+    if not ts:
+        return ""
+    seconds = age_seconds(ts)
+    hours = seconds / 3600
+    if hours < 48:
+        return _plural(max(1, round(hours)), "hour") + " old"
+    days = hours / 24
+    if days < 90:
+        return _plural(max(1, round(days)), "day") + " old"
+    months = days / 30
+    if months < 24:
+        return _plural(max(1, round(months)), "month") + " old"
+    return _plural(max(1, round(days / 365)), "year") + " old"
 
-    def pcm(b: bytes) -> bytes | None:
-        if b[:4] != b"RIFF" or b[8:12] != b"WAVE":
-            return None
-        off, end = 12, len(b)
-        while off + 8 <= end:
-            cid, size = b[off:off + 4], struct.unpack_from("<I", b, off + 4)[0]
-            if cid == b"data":
-                return b[off + 8:off + 8 + size]
-            off += 8 + size + (size & 1)
-        return None
 
-    parts = [p for p in (pcm(w) for w in wavs) if p]
-    if not parts:
-        return None
-    body = b"".join(parts)
-    header = bytearray()
-    header += b"RIFF"
-    header += struct.pack("<I", 36 + len(body))
-    header += b"WAVEfmt "
-    header += struct.pack("<IHHIIHH", 16, 1, channels, rate,
-                          rate * channels * width, channels * width,
-                          width * 8)
-    header += b"data"
-    header += struct.pack("<I", len(body))
-    return bytes(header) + body
+def _plural(n: int, unit: str) -> str:
+    return f"{n} {unit}" if n == 1 else f"{n} {unit}s"
+

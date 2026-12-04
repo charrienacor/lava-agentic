@@ -1,36 +1,34 @@
 """The stack's values, resolved from files + environment.
 
-WHAT the stack runs on no longer lives in code. Two files are the
+WHAT the stack runs on no longer lives in code. Three files are the
 source of truth — edit them, not Python:
 
     config/settings.yaml     the stack: LLM (models, temperature, api
-                             url), search endpoints, the voice models
+                             url), search endpoints, the search
+                             identity (user agent, language, region)
     config/prompts.yaml      every prompt the app sends an LLM
+    config/markup.yaml       the chat UI's rich-text rules — which
+                             delimiters render as which emphasis
+                             (OPTIONAL: no file, no emphasis)
 
 This module is the resolution, nothing more: read the files, lay the
 environment over them (highest first: the real environment, then
 .env lines, then settings.yaml), and hand every module one frozen
-``Config`` — so the agent, the tools and the voice loop all agree on
+``Config`` — so the agent and the tools all agree on
 what is wired, and ``context_status`` / the hello payload report it
 without re-reading anything in six modules.
 
-Keys never live in the files: GEMINI_API_KEY (the LLM planner AND
-the Gemini ASR fallback), GROQ_API_KEY (the cloud ASR's first
-choice), TAVILY_API_KEY (web search) and GITHUB_TOKEN go in ``.env``
+Keys never live in the files: GEMINI_API_KEY (the LLM planner),
+TAVILY_API_KEY (web search) and GITHUB_TOKEN go in ``.env``
 — ``. ./.env`` in run.sh's shell, or this module's own reader for
 python -m lava; real environment variables always win, and
 ``LAVA_DOTENV`` points at another file or is ``off``.
 
-Host paths stay in the environment too (they are not values but
-where the values live): ``LAVA_MODELS_DIR`` (default ``models/`` next
-to the app) holds ``silero_vad.onnx`` and ``piper/<voice>-<quality>/``
-or a flat ``piper/<voice>-<quality>.onnx`` pair; ``PIPER_BIN``,
-``PIPER_DIR``, ``LAVA_VAD_ONNX`` override directly. And
 ``LAVA_CONFIG_DIR`` relocates this whole config/ folder.
 
 Endpoint/binary overrides exist for the tests (LAVA_LLM_API_URL,
-LAVA_TAVILY_URL, LAVA_DDG_URL, LAVA_NEWS_URL, LAVA_ASR_URL,
-LAVA_ASR_GEMINI_URL, LAVA_LLM_PRIMARY_MODEL, ...) so the whole
+LAVA_TAVILY_URL, LAVA_DDG_URL, LAVA_NEWS_URL,
+LAVA_LLM_PRIMARY_MODEL, ...) so the whole
 stack is exercisable offline against fakes — the same code paths
 the real endpoints drive.
 
@@ -43,6 +41,7 @@ values of its own.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -63,9 +62,10 @@ def read_yaml(path: Path) -> dict:
 
     PyYAML when the host has it; otherwise lava's reader for the
     subset the shipped files use (nested maps, scalars, quoted
-    strings, block lists, block scalars). The subset is the contract:
-    both readers agree on these files — the built-in one names the
-    line that leaves it.
+    strings, block lists of scalars AND of mappings, flow lists of
+    scalars, block scalars). The subset is the contract: both readers
+    agree on these files — the built-in one names the line that
+    leaves it.
     """
     text = Path(path).read_text(encoding="utf-8")
     try:
@@ -83,10 +83,12 @@ def _read_yaml_subset(text: str) -> dict:
 
     Supports: comments (#), blank lines, nested maps by indentation,
     plain scalars (numbers, true/false, null/~), 'single' and "double"
-    quoted strings, block lists of scalars ("- item"), block scalars
-    (| literal and > folded, with '-' chomping), trailing comments
-    after plain scalars. Rejects flow style ({...} [...]) with a clear
-    error instead of mis-parsing it.
+    quoted strings, block lists of scalars ("- item") and of mappings
+    ("- key: value" with the item's keys below the dash), flat flow
+    lists of scalars ("[a, b]"), block scalars (| literal and >
+    folded, with '-' chomping), trailing comments after plain
+    scalars. Rejects flow style beyond flat lists ({...}, nesting)
+    with a clear error instead of mis-parsing it.
     """
     lines = text.splitlines()
     value, i = _yaml_block(lines, 0, 0)
@@ -158,6 +160,21 @@ def _yaml_map(lines: list[str], i: int, indent: int):
     return mapping, i
 
 
+def _yaml_pair_shape(item: str) -> bool:
+    """"key: value" (or bare "key:") — a mapping item under a dash, not
+    a scalar that merely contains a colon: the separator must be a
+    colon followed by a space or end-of-item, so "https://x" is a plain
+    scalar and "name: codeblock" is a pair. A '#' before the colon
+    means the colon is COMMENT text ("gemini-x  # cheap: the everyday
+    turns" is a scalar with a comment), not a separator."""
+    head, sep, rest = item.partition(":")
+    if not sep or not head.strip() or head != head.strip():
+        return False
+    if "#" in head:
+        return False
+    return rest == "" or rest[:1] in " \t"
+
+
 def _yaml_list(lines: list[str], i: int, indent: int):
     items = []
     while True:
@@ -176,6 +193,25 @@ def _yaml_list(lines: list[str], i: int, indent: int):
             else:
                 value, i = _yaml_block(lines, i, child)
                 items.append(value)
+        elif (item[:1] not in ("'", '"', "[", "|", ">")
+              and _yaml_pair_shape(item)):
+            # a MAPPING item: "- key: value", the item's other keys on
+            # the lines below the dash. The dash is only indent —
+            # blank it (the line is this item's first line now, at the
+            # child indent its siblings already use) and parse the map
+            # from there; it stops by itself at the next '- ' line.
+            # The mutation is safe: that line is consumed by exactly
+            # this call, and the parsed tree never re-reads it.
+            child = _yaml_child_indent(lines, i, indent)
+            if child is None:               # single pair, nothing below
+                head, _, rest = item.partition(":")
+                rest = rest.strip()
+                items.append({head: _yaml_scalar_inline(rest, i - 1)}
+                             if rest else {head: None})
+                continue
+            lines[i - 1] = " " * child + item
+            value, i = _yaml_map(lines, i - 1, child)
+            items.append(value)
         elif item in ("|", "|-", ">", ">-"):
             value, i = _yaml_scalar_block(lines, i, indent, item)
             items.append(value)
@@ -211,15 +247,53 @@ def _yaml_scalar_block(lines: list[str], i: int, parent: int, header: str):
     return text + "\n", i
 
 
+def _yaml_flow_list(text: str, line_no: int) -> list:
+    """[a, b, 'c'] — the ONE flow shape the shipped files use: a flat
+    list of scalars. Commas inside quotes are data; anything deeper
+    (a nested flow, a flow map) or an unterminated list is a loud
+    error, never a silent mis-parse."""
+    end = text.find("]")
+    if end == -1:
+        raise ValueError(f"yaml: unterminated flow list "
+                         f"(line {line_no}): {text!r}")
+    tail = text[end + 1:].strip()
+    if tail and not tail.startswith("#"):
+        raise ValueError(f"yaml: junk after the flow list "
+                         f"(line {line_no}): {tail!r}")
+    inner = text[1:end].strip()
+    if not inner:
+        return []
+    parts, cur, quote = [], [], None
+    for ch in inner:
+        if quote:
+            if ch == quote:
+                quote = None
+            cur.append(ch)
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            cur.append(ch)
+            continue
+        if ch == ",":
+            parts.append("".join(cur))
+            cur = []
+            continue
+        if ch in "[{":
+            raise ValueError(f"yaml: nested flow is outside the "
+                             f"supported subset (line {line_no}): "
+                             f"{text!r}")
+        cur.append(ch)
+    parts.append("".join(cur))
+    return [_yaml_scalar_inline(part.strip(), line_no)
+            for part in parts if part.strip()]
+
+
 def _yaml_scalar_inline(text: str, line_no: int):
     t = text.strip()
+    if t[:1] == "[":                         # [a, b] — a flat flow list
+        return _yaml_flow_list(t, line_no)
     if t[:1] in ("'", '"'):                  # quoted: verbatim, no comments
-        quote = t[0]
-        end = t.find(quote, 1)
-        if end == -1:
-            raise ValueError(f"yaml: unterminated quote "
-                             f"(line {line_no}): {t!r}")
-        return t[1:end]
+        return _yaml_quoted_scalar(t, line_no)
     for marker in (" #", "\t#"):             # a comment starts at space + #
         at = t.find(marker)
         if at != -1:
@@ -241,6 +315,49 @@ def _yaml_scalar_inline(text: str, line_no: int):
     if t.lower() in ("inf", "-inf", "+inf", "nan", "infinity"):
         return t
     return value
+
+
+def _yaml_quoted_scalar(t: str, line_no: int) -> str:
+    """A quoted scalar's body, with the quote rules YAML gives it.
+
+    The one rule that matters for the SHIPPED files: in a
+    SINGLE-quoted scalar a doubled quote folds to one literal —
+    ``'it''s'`` is "it's" (an apostrophe inside is written twice).
+    The reader this replaces stopped at the FIRST quote it saw, so four
+    shipped prompt lines — ``primary''s`` among them — silently loaded
+    TRUNCATED on a host without PyYAML: the words the model and the
+    user hear cut mid-sentence, with the non-empty boot check none the
+    wiser. Doubling folds here, per the spec, because the shipped
+    files write their quotes this way; in a DOUBLE-quoted scalar a bare
+    quote TERMINATES (the spec's own rule — doubling is not an escape
+    there), and the shipped subset simply uses no double-quoted
+    values: a file that does, or that needs backslash escapes, is
+    outside the subset and gets a loud error rather than a wrong
+    value. Anything left after the closing quote that is not a
+    trailing comment is an error naming the line, never a silent
+    drop."""
+    quote = t[0]
+    body = t[1:]
+    out: list[str] = []
+    i = 0
+    while i < len(body):
+        if body[i] == quote:
+            if quote == "'" and i + 1 < len(body) \
+                    and body[i + 1] == quote:
+                out.append(quote)            # the doubled pair: one quote
+                i += 2
+                continue
+            break                            # the closing quote
+        out.append(body[i])
+        i += 1
+    else:                                    # no closing quote found at all
+        raise ValueError(f"yaml: unterminated quote "
+                         f"(line {line_no}): {t!r}")
+    rest = body[i + 1:].strip()
+    if rest and not rest.startswith("#"):
+        raise ValueError(f"yaml: junk after the closing quote "
+                         f"(line {line_no}): {rest!r}")
+    return "".join(out)
 
 
 def _llm_chain(s: dict, lookup) -> tuple[str, ...]:
@@ -290,6 +407,36 @@ def _llm_chain(s: dict, lookup) -> tuple[str, ...]:
     return tuple(legacy) or _DEFAULT_LLM_MODELS
 
 
+def _weak_hosts(s: dict) -> tuple[str, ...]:
+    """The social/UGC hosts whose search results are dropped when the
+    same search returns editorial or official pages. OPTIONAL key: an
+    older or minimal settings.yaml without it means no filtering — the
+    empty tuple, not an error (see _llm_chain's legacy tolerance)."""
+    try:
+        hosts = _mapping_get(s, "search.weak_hosts", "settings.yaml")
+    except ValueError:
+        return ()
+    if not isinstance(hosts, list):
+        return ()
+    return tuple(str(h).strip().lower() for h in hosts
+                 if str(h).strip())
+
+
+def _exclude_domains(s: dict) -> tuple[str, ...]:
+    """The hosts BANNED from search results outright — dropped
+    unconditionally, kept never (unlike weak_hosts, which yields when
+    it is all there is). OPTIONAL key: no key in settings.yaml means
+    nothing is banned — the empty tuple, not an error."""
+    try:
+        hosts = _mapping_get(s, "search.exclude_domains", "settings.yaml")
+    except ValueError:
+        return ()
+    if not isinstance(hosts, list):
+        return ()
+    return tuple(str(h).strip().lower() for h in hosts
+                 if str(h).strip())
+
+
 def _vlm_chain(s: dict, lookup) -> tuple[str, ...]:
     """The VISION model chain, in try-order. Precedence:
 
@@ -323,15 +470,31 @@ def _vlm_chain(s: dict, lookup) -> tuple[str, ...]:
 # value is a clear boot error naming the key, not a None deep in a turn
 _SETTING_KEYS = (
     "llm.models", "llm.temperature", "llm.api_url",
-    "search.tavily_url", "search.ddg_url", "search.news_url", "search.time_ranges",
-    "voice.asr_provider", "voice.asr_model", "voice.asr_url",
-    "voice.asr_gemini_model", "voice.asr_gemini_url",
-    "voice.vad_model", "voice.piper_voice", "voice.piper_quality",
+    "search.tavily_url", "search.ddg_url", "search.news_url",
+    "search.bing_news_url", "search.time_ranges",
+    "search.stale_after_days",
+    "search.user_agent", "search.accept_language",
+    "search.ddg_kl", "search.news_hl", "search.news_gl", "search.news_ceid",
+    "triage.web_markers", "triage.news_markers",
+    "triage.primary_url_patterns",
 )
 
 # every prompt the code sends — same contract as _SETTING_KEYS
-PROMPT_KEYS = ("agentic_system", "llm_unavailable_answer",
-               "view_image_prompt")
+PROMPT_KEYS = ("triage_changing", "agentic_system", "agentic_now_line",
+               "agentic_nudge_json", "agentic_nudge_final",
+               "agentic_context_pressure", "agentic_context_folded",
+               "agentic_bash_refusal",
+               "greeting",
+               "llm_unavailable_answer",
+               "view_image_prompt",
+               "web_answer_corroborated", "web_answer_date_conflict",
+               "web_answer_single_source", "web_answer_secondary",
+               "web_escalation_lead",
+               "web_answer_dated_lead", "web_answer_undated_lead",
+               "web_answer_stale",
+               "web_answer_date_note", "web_answer_page_mute",
+               "web_answer_unreadable", "web_answer_unfetchable",
+               "web_answer_service_down")
 
 _SETTINGS_CACHE: dict[str, tuple[int, dict]] = {}
 _PROMPTS_CACHE: dict[str, tuple[int, dict]] = {}
@@ -377,6 +540,94 @@ def load_prompts() -> dict:
     (present AND non-empty: a prompt is words)."""
     return _load_validated("prompts.yaml", PROMPT_KEYS, _PROMPTS_CACHE,
                            nonempty=True)
+
+
+# ---- markup.yaml: the chat UI's rich-text rules ------------------------ #
+# which delimiters in an answer render as which emphasis. The rules are
+# DATA (this file's header documents them); the UI ships a generic
+# engine that renders whatever rules it is served. Two lists the engine
+# and this loader share, both SAFETY lists, not content: no rule may
+# emit an element outside the tag allowlist, and a name must be a slug
+# because it becomes a CSS class — a quoted or spaced name could not be
+# one. Style TOKENS are not validated here: the engine ignores the ones
+# it does not know (a vocabulary check would duplicate the engine's own
+# list and drift with it).
+_MARKUP_CACHE: dict[str, tuple[int, dict]] = {}
+_MARKUP_TAGS = ("strong", "em", "b", "i", "u", "s", "del", "ins",
+                "code", "pre", "mark", "span")
+_MARKUP_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def load_markup() -> dict:
+    """markup.yaml, validated and cached by (path, mtime) — the chat
+    UI's rich-text rules (see that file's header for the rule shape).
+
+    Unlike settings.yaml and prompts.yaml this file is OPTIONAL: no
+    file means no rules, and the UI renders plain text — emphasis is
+    cosmetic, so its absence degrades honestly instead of failing the
+    boot. A file that IS present must be RIGHT: every rule is checked
+    here so a typo is a loud error naming the rule at load, not a
+    half-rendered chat page later — name a slug (and unique), tag on
+    the allowlist, pattern compiling with at least one capturing
+    group (the first group that matched is the rendered content),
+    styles a non-empty list of tokens."""
+    path = config_dir() / "markup.yaml"
+    if not path.is_file():
+        return {"rules": []}
+    mtime = path.stat().st_mtime_ns
+    cached = _MARKUP_CACHE.get(str(path))
+    if cached and cached[0] == mtime:
+        return cached[1]
+    data = read_yaml(path)
+    raw = data.get("rules")
+    if raw is None:
+        raise RuntimeError(f"{path}: missing 'rules' (an empty list is "
+                           f"plain text; the key must be there)")
+    if not isinstance(raw, list):
+        raise RuntimeError(f"{path}: 'rules' must be a list of rules")
+    rules: list[dict] = []
+    names: set[str] = set()
+    for i, item in enumerate(raw):
+        where = f"{path}: rule {i}"
+        if not isinstance(item, dict) or not {"name", "tag", "pattern",
+                                              "styles"} <= set(item):
+            raise RuntimeError(f"{where}: must be a mapping with name, "
+                               f"tag, pattern, styles")
+        name, tag = item["name"], item["tag"]
+        pattern, styles = item["pattern"], item["styles"]
+        if not (isinstance(name, str) and _MARKUP_NAME.match(name)):
+            raise RuntimeError(f"{where}: 'name' must be 1-32 chars of "
+                               f"A-Z a-z 0-9 _ - (it becomes the CSS "
+                               f"class mk-<name>)")
+        if name in names:
+            raise RuntimeError(f"{where}: duplicate name '{name}' — "
+                               f"one class per rule")
+        names.add(name)
+        if tag not in _MARKUP_TAGS:
+            raise RuntimeError(f"{where}: 'tag' must be one of "
+                               f"{', '.join(_MARKUP_TAGS)} — the UI "
+                               f"renders only these elements")
+        if not (isinstance(pattern, str) and pattern.strip()):
+            raise RuntimeError(f"{where}: 'pattern' is missing or empty")
+        try:
+            compiled = re.compile(pattern)
+        except re.error as exc:
+            raise RuntimeError(f"{where}: 'pattern' does not compile: "
+                               f"{exc}") from None
+        if compiled.groups < 1:
+            raise RuntimeError(f"{where}: 'pattern' needs at least one "
+                               f"capturing group — the first group that "
+                               f"matched is the rendered content")
+        if not (isinstance(styles, list) and styles and
+                all(isinstance(tok, str) and tok.strip()
+                    for tok in styles)):
+            raise RuntimeError(f"{where}: 'styles' must be a non-empty "
+                               f"list of style tokens")
+        rules.append({"name": name, "tag": tag, "pattern": pattern,
+                      "styles": list(styles)})
+    result = {"rules": rules}
+    _MARKUP_CACHE[str(path)] = (mtime, result)
+    return result
 
 
 # ---- .env: the credentials layer ----------------------------------------------- #
@@ -463,7 +714,7 @@ def _mcp_servers(dotenv: dict[str, str]) -> dict[str, str]:
     """MCP servers: settings.yaml ``mcp.servers`` (name -> command),
     with ``LAVA_MCP_SERVERS`` (``name=command; name2=command2``) laid
     over it. A bad entry is skipped, never a boot error — an optional
-    extension must not brick the appliance."""
+    extension must not brick the app."""
     try:
         configured = dict((settings().get("mcp") or {}).get("servers") or {})
     except Exception:
@@ -489,7 +740,26 @@ _S = settings()        # the dataclass defaults ARE the file's values —
 # bare-Config default — a test pins file and constant together)
 _DEFAULT_LLM_MODELS = ("gemini-3.5-flash-lite",   # fast, cheap, everyday
                        "gemini-4-hydrogen",       # stronger, agentic
-                       "gemini-3.8-flash")        # stable last resort
+                       "gemini-3.8-flash",        # stable last resort
+                       "gemini-3.6-flash",        # capacity alternates:
+                       "gemini-3.7-flash")        # free-tier 503 waves
+
+
+def _as_bool(value, default: bool = True) -> bool:
+    """A settings/env value that may be a YAML bool or its text twin."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if not text:
+        return default
+    return text not in ("0", "false", "off", "no", "disable", "disabled")
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    return _as_bool(value, default) if value not in (None, "") else default
 
 
 @dataclass
@@ -507,6 +777,14 @@ class Config:
     llm_fallback: str = ""
     llm_temperature: float = float(_mapping_get(_S, "llm.temperature",
                                                 "settings.yaml"))
+    # thinking tokens share the output budget and dominate latency; a
+    # CAP (thinkingConfig.thinkingBudget) bounds them. None = the field
+    # is not sent at all (the model's own default behavior).
+    llm_thinking_budget: int | None = None
+    # social/UGC hosts whose search results are dropped when editorial or
+    # official pages exist in the same result set (data: search.weak_hosts)
+    search_weak_hosts: tuple[str, ...] = ()
+    search_exclude_domains: tuple[str, ...] = ()
     llm_api_key: str = ""
     llm_api_url: str = _mapping_get(_S, "llm.api_url", "settings.yaml")
 
@@ -514,23 +792,33 @@ class Config:
     tavily_url: str = _mapping_get(_S, "search.tavily_url", "settings.yaml")
     ddg_url: str = _mapping_get(_S, "search.ddg_url", "settings.yaml")
     news_url: str = _mapping_get(_S, "search.news_url", "settings.yaml")
-
-    asr_provider: str = _mapping_get(_S, "voice.asr_provider", "settings.yaml")
-    asr_model: str = _mapping_get(_S, "voice.asr_model", "settings.yaml")
-    asr_url: str = _mapping_get(_S, "voice.asr_url", "settings.yaml")
-    asr_gemini_model: str = _mapping_get(_S, "voice.asr_gemini_model",
-                                         "settings.yaml")
-    asr_gemini_url: str = _mapping_get(_S, "voice.asr_gemini_url",
-                                       "settings.yaml")
-    groq_key: str = ""              # the cloud ASR's first choice (.env)
-    vad_model: str = _mapping_get(_S, "voice.vad_model", "settings.yaml")
-    piper_bin: str = ""              # explicit piper binary (tests/hosts)
-    piper_voice: str = _mapping_get(_S, "voice.piper_voice", "settings.yaml")
-    piper_quality: str = _mapping_get(_S, "voice.piper_quality",
+    # the news fallback chain's SECOND engine: Google News RSS answers
+    # with redirector links a stdlib fetch cannot follow (the target is
+    # computed client-side); Bing News RSS answers with apiclick links
+    # urllib follows to the real article — the chain keeps a fetchable
+    # answer on the board when Google's links go JS-only
+    bing_news_url: str = _mapping_get(_S, "search.bing_news_url",
                                       "settings.yaml")
-    piper_dir: str = ""              # where the .onnx voice lives
-    models_dir: str = ""             # the audio models root (models/)
-    vad_onnx: str = ""               # the Silero ONNX build's path
+    # the search identity — WHO the fallback engines' requests say they
+    # are (settings.yaml's search.user_agent / accept_language) and
+    # WHERE they search from (the region keys, each named for the engine
+    # parameter it feeds). The defaults ARE the shipped file's values,
+    # like every default above: bare Config() means exactly what the
+    # file says, and the code carries no browser identity of its own —
+    # a User-Agent pinned to one Chrome build in the Python is a 403
+    # waiting for the build to age out, fixable only by a release.
+    search_user_agent: str = _mapping_get(_S, "search.user_agent",
+                                         "settings.yaml")
+    search_accept_language: str = _mapping_get(
+        _S, "search.accept_language", "settings.yaml")
+    search_ddg_kl: str = _mapping_get(_S, "search.ddg_kl",
+                                      "settings.yaml")
+    search_news_hl: str = _mapping_get(_S, "search.news_hl",
+                                       "settings.yaml")
+    search_news_gl: str = _mapping_get(_S, "search.news_gl",
+                                       "settings.yaml")
+    search_news_ceid: str = _mapping_get(_S, "search.news_ceid",
+                                         "settings.yaml")
 
     # the agentic loop's guardrails (lava.agent): how many LLM decisions
     # a turn may take, and its wall-clock budget — a loop that can
@@ -553,7 +841,6 @@ class Config:
             return (os.environ.get(name)
                     or dotenv.get(name) or default)
 
-        models_dir = lookup("LAVA_MODELS_DIR", str(APP_ROOT / "models"))
         key = (os.environ.get("GEMINI_API_KEY")
                or os.environ.get("GOOGLE_API_KEY")
                or os.environ.get("LAVA_GEMINI_KEY")
@@ -566,14 +853,30 @@ class Config:
                                     str(yaml_temp)))
         except ValueError:
             temperature = yaml_temp
+        thinking_raw = _env("LAVA_LLM_THINKING_BUDGET", None)
+        if thinking_raw is None:
+            try:                       # OPTIONAL key: an older or minimal
+                thinking_raw = _mapping_get(   # settings.yaml lacks it
+                    s, "llm.thinking_budget", "settings.yaml")
+            except ValueError:
+                thinking_raw = None
+        thinking: int | None = None
+        if thinking_raw not in (None, "", "none", "off"):
+            try:
+                thinking = max(0, int(float(str(thinking_raw))))
+            except ValueError:
+                thinking = None
         return Config(
             llm_models=_llm_chain(s, lookup),
             llm_vlm_models=_vlm_chain(s, lookup),
             llm_temperature=temperature,
+            llm_thinking_budget=thinking,
             llm_api_key=key,
             llm_api_url=_env("LAVA_LLM_API_URL",
                              _mapping_get(s, "llm.api_url", "settings.yaml")),
             tavily_key=lookup("TAVILY_API_KEY"),
+            search_weak_hosts=_weak_hosts(s),
+            search_exclude_domains=_exclude_domains(s),
             tavily_url=_env("LAVA_TAVILY_URL",
                            _mapping_get(s, "search.tavily_url",
                                          "settings.yaml")),
@@ -581,38 +884,26 @@ class Config:
                          _mapping_get(s, "search.ddg_url", "settings.yaml")),
             news_url=_env("LAVA_NEWS_URL",
                           _mapping_get(s, "search.news_url", "settings.yaml")),
-            asr_provider=_env("LAVA_ASR_PROVIDER",
-                              _mapping_get(s, "voice.asr_provider",
-                                           "settings.yaml")),
-            asr_model=_env("LAVA_ASR_MODEL",
-                           _mapping_get(s, "voice.asr_model",
-                                        "settings.yaml")),
-            asr_url=_env("LAVA_ASR_URL",
-                         _mapping_get(s, "voice.asr_url", "settings.yaml")),
-            asr_gemini_model=_env("LAVA_ASR_GEMINI_MODEL",
-                                  _mapping_get(s, "voice.asr_gemini_model",
-                                               "settings.yaml")),
-            asr_gemini_url=_env("LAVA_ASR_GEMINI_URL",
-                                _mapping_get(s, "voice.asr_gemini_url",
-                                             "settings.yaml")),
-            groq_key=(os.environ.get("GROQ_API_KEY")
-                      or dotenv.get("GROQ_API_KEY")
-                      or os.environ.get("LAVA_GROQ_KEY")
-                      or dotenv.get("LAVA_GROQ_KEY") or ""),
-            vad_model=_env("LAVA_VAD_MODEL",
-                           _mapping_get(s, "voice.vad_model",
-                                        "settings.yaml")),
-            piper_bin=lookup("PIPER_BIN"),
-            piper_voice=_env("PIPER_VOICE",
-                             _mapping_get(s, "voice.piper_voice",
-                                          "settings.yaml")),
-            piper_quality=_env("PIPER_QUALITY",
-                               _mapping_get(s, "voice.piper_quality",
+            bing_news_url=_env("LAVA_BING_NEWS_URL",
+                               _mapping_get(s, "search.bing_news_url",
                                             "settings.yaml")),
-            piper_dir=lookup("PIPER_DIR", str(Path(models_dir) / "piper")),
-            models_dir=models_dir,
-            vad_onnx=lookup("LAVA_VAD_ONNX",
-                            str(Path(models_dir) / "silero_vad.onnx")),
+            # the search identity: no env override, deliberately — the
+            # swap-the-file tests (LAVA_CONFIG_DIR) are the proof that
+            # these follow the FILE, the same way the triage vocabularies
+            # and the stale window prove it (a value with no test need
+            # gets no env surface to drift behind)
+            search_user_agent=_mapping_get(s, "search.user_agent",
+                                            "settings.yaml"),
+            search_accept_language=_mapping_get(
+                s, "search.accept_language", "settings.yaml"),
+            search_ddg_kl=_mapping_get(s, "search.ddg_kl",
+                                       "settings.yaml"),
+            search_news_hl=_mapping_get(s, "search.news_hl",
+                                        "settings.yaml"),
+            search_news_gl=_mapping_get(s, "search.news_gl",
+                                        "settings.yaml"),
+            search_news_ceid=_mapping_get(s, "search.news_ceid",
+                                          "settings.yaml"),
             agent_max_steps=_int_env("LAVA_AGENT_MAX_STEPS", 10),
             agent_budget_s=_float_env("LAVA_AGENT_BUDGET_S", 240.0),
             mcp_servers=_mcp_servers(dotenv),
@@ -660,20 +951,8 @@ class Config:
 
     def stack_summary(self) -> dict:
         """What hello / context_status report: the stack AS CONFIGURED —
-        availability is each component's own call (voice.py probes the
-        host); this is the intent."""
-        provider = (self.asr_provider
-                    if self.asr_provider not in ("", "auto") else
-                    ("groq" if self.groq_key
-                     else "gemini" if self.llm_api_key else "cloud"))
-        model = (self.asr_gemini_model if provider == "gemini"
-                 else self.asr_model)
+        this is the intent, not a probe."""
         return {
             "llm": self.llm_summary(),
             "search": self.search_summary(),
-            "voice": {
-                "asr": f"{provider} {model} (cloud)",
-                "vad": "silero",
-                "tts": f"piper {self.piper_voice}",
-            },
         }

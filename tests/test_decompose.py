@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from lava.agent import (CORPUS_TOP, CORPUS_TOP_1, CORPUS_TOP_2, Agent,
@@ -136,11 +137,22 @@ class DecomposeTest(unittest.TestCase):
 
 class PlannerTest(unittest.TestCase):
     """Step 2: the predicate picks the plan's shape — through the real
-    ``plan_tools`` (no corpus wired: nothing to anchor, the workhorse's
-    default shape)."""
+    ``plan_tools`` over a corpus with sources indexed (the workhorse's
+    shapes are corpus shapes: with nothing indexed and no internal
+    signal, an ask is a PUBLIC fact and routes to the web instead)."""
 
     def setUp(self):
-        self.ctx = ToolContext(workspace=Path("."))
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        (root / "data").mkdir(parents=True)
+        (root / "data" / "policy.md").write_text(POLICY, encoding="utf-8")
+        self.corpus = CorpusManager(root / "data")
+        self.corpus.ingest("policy.md", "c1")
+        self.ctx = ToolContext(workspace=Path("."), chat_id="c1",
+                               corpus=self.corpus)
+
+    def tearDown(self):
+        self.tmp.cleanup()
 
     def test_comparison_runs_parallel_queries_and_reads_both_sides(self):
         plan = plan_tools("the family plan vs the individual plan", self.ctx)
@@ -193,6 +205,15 @@ class RulesAgentTest(unittest.TestCase):
                            workspace=self.workspace, gateway=None)
         # the rules planner answers (no gateway wired)
         self.assertEqual(self.agent.planner_kind, "rules")
+        # hermetic web: a public gap now escalates to the web (the .env's
+        # live Tavily key would answer for real) — both provider paths
+        # patched to fail instantly, offline exactly as reported
+        for target in ("lava.tools.web._http_get",
+                       "lava.tools.web._tavily_search"):
+            patcher = unittest.mock.patch(target,
+                                          side_effect=OSError("offline"))
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self.tmp.cleanup()

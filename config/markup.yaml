@@ -1,0 +1,82 @@
+# The chat UI's rich-text rules: which delimiters in an answer render
+# as which emphasis. This FILE is the source of truth — the UI ships
+# a generic engine (static/markup.js, served to the page) that knows
+# NO rule of its own; it renders whatever /markup.json hands it, and
+# /markup.json is this file. Add, reorder or delete a rule here and
+# the next page load renders accordingly — no code change, no rebuild
+# (the loader re-reads on mtime change; reload the browser).
+#
+# Each rule:
+#   name     a slug — it becomes the CSS class mk-<name> (1-32 chars
+#            of A-Z a-z 0-9 _ -), unique across the file
+#   tag      the element the match renders as — ONLY these are
+#            allowed (strong, em, b, i, u, s, del, ins, code, pre,
+#            mark, span); anything else is a load error, so a rule
+#            can never smuggle an unknown element into the page
+#   pattern  a regular expression over the ESCAPED answer text (the
+#            page escapes HTML before rendering, so a rule can only
+#            wrap, never inject). The FIRST capturing group that
+#            matched is the rendered content — delimiters are the
+#            rest of the match and are dropped. Must compile and must
+#            capture; the engine matches with flags "gm"
+#   styles   a list of style TOKENS the engine's stylesheet knows:
+#            bold, italic, mono, strike, underline, highlight,
+#            code-chip, block (unknown tokens are ignored)
+#
+# ORDER IS PRECEDENCE: at each position the FIRST rule whose pattern
+# matches wins, and the whole match is consumed — so list the longer
+# delimiters before their prefixes (bold-italic before bold before
+# italic; a fenced block before the inline backtick that would
+# otherwise eat its fence). The engine applies every rule in ONE pass
+# over the text, which is also why one rule's inserted tags can never
+# be re-matched by a later rule.
+#
+# This file is OPTIONAL: absent or empty "rules:" renders plain text
+# (never a boot error — emphasis is cosmetic). It is also OPERATOR
+# data, like prompts.yaml: write patterns you trust; a pathological
+# regex here is a pathological regex in every bubble.
+
+rules:
+  # ``` fenced blocks -> a mono block (before the inline rule below,
+  # so the fence is never eaten as three inline backticks)
+  - name: codeblock
+    tag: pre
+    pattern: '```(?:[^`\n]*)\n?([\s\S]+?)\n?```'
+    styles: [mono, block]
+
+  # ***bold italic*** / ___bold italic___
+  - name: bolditalic
+    tag: em
+    pattern: '\*\*\*(?!\s)([^*]+?)\*\*\*|___(?!\s)([^_]+?)___'
+    styles: [bold, italic]
+
+  # **bold** / __bold__
+  - name: bold
+    tag: strong
+    pattern: '\*\*(?!\s)([^*]+?)\*\*|__(?!\s)([^_]+?)__'
+    styles: [bold]
+
+  # *italic* / _italic_ — the underscore form refuses to start inside
+  # a word, so snake_case_names never italicize
+  - name: italic
+    tag: em
+    pattern: '\*(?!\s)([^*\n]+?)\*|(?<![\w])_(?!\s)([^_\n]+?)_'
+    styles: [italic]
+
+  # ~~struck~~
+  - name: strike
+    tag: del
+    pattern: '~~(?!\s)([^~\n]+?)~~'
+    styles: [strike]
+
+  # `inline code`
+  - name: code
+    tag: code
+    pattern: '`([^`\n]+?)`'
+    styles: [mono, code-chip]
+
+  # ==highlighted==
+  - name: highlight
+    tag: mark
+    pattern: '==(?!\s)([^=\n]+?)=='
+    styles: [highlight]

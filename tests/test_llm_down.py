@@ -14,7 +14,7 @@ structural, tested here from both ends:
   never a copied string), and NEVER the gap text;
 * a chain death + a rules HIT => the cited answer unchanged (the
   swap replaces only the misleading gap, never a real answer);
-* no chain to die (a rules-only appliance, gateway=None) => the gap
+* no chain to die (a rules-only assistant, gateway=None) => the gap
   answer stays what it always was — that config was never promised a
   model;
 * the WORDS live in prompts.yaml (llm_unavailable_answer): reword the
@@ -70,6 +70,16 @@ class LlmDownAnswerTest(unittest.TestCase):
         self.agent = Agent(build_registry(), EventBus(), self.corpus,
                            workspace=self.workspace, gateway=self.down)
         self.assertEqual(self.agent.planner_kind, "agentic")
+        # hermetic web: the rules fallback's public gap (UNCOVERED is a
+        # public ask) now escalates to the web — and this checkout's
+        # .env carries a live Tavily key, so both provider paths are
+        # patched to fail instantly, offline exactly as reported
+        for target in ("lava.tools.web._http_get",
+                       "lava.tools.web._tavily_search"):
+            patcher = unittest.mock.patch(target,
+                                          side_effect=OSError("offline"))
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -95,7 +105,7 @@ class LlmDownAnswerTest(unittest.TestCase):
         self.assertIn("Dana", answer["text"])
         self.assertTrue(answer["citations"])
 
-    def test_rules_only_appliance_keeps_its_gap_answer(self):
+    def test_rules_only_assistant_keeps_its_gap_answer(self):
         """gateway=None was never promised a model: its miss is the
         honest gap it always was, and no swap may touch it."""
         agent = Agent(build_registry(), EventBus(), self.corpus,
@@ -169,3 +179,73 @@ class LlmDownAnswerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --------------------------------------------------------------------------- #
+# full duplex: a new ask preempts the running turn                             #
+# --------------------------------------------------------------------------- #
+
+class TurnPreemptionTest(unittest.TestCase):
+    """A full-duplex agent cannot refuse a new utterance because a turn
+    is still running: the user talked over the answer, the new utterance
+    WINS. The running turn's cancel event is set at every seam, it
+    unwinds as "interrupted", and the new ask carries the conversation."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        (root / "data").mkdir()
+        self.corpus = CorpusManager(root / "data")
+        self.workspace = root / "workspace"
+        self.workspace.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_new_ask_preempts_the_running_turn(self):
+        import json as _json
+        import threading as _threading
+        import time as _time
+
+        class BlockingGateway:
+            """First call: blocks until released (the turn is running);
+            later calls answer instantly."""
+
+            available = True
+
+            def __init__(self):
+                self.entered = _threading.Event()
+                self.release = _threading.Event()
+                self.calls = 0
+
+            def chat(self, messages, **kw):
+                self.calls += 1
+                if self.calls == 1:
+                    self.entered.set()
+                    while not self.release.is_set():
+                        _time.sleep(0.02)
+                return _json.dumps({"answer": f"reply {self.calls}"})
+
+        gw = BlockingGateway()
+        agent = Agent(build_registry(), EventBus(), self.corpus,
+                      workspace=self.workspace, gateway=gw)
+
+        first: dict = {}
+        t1 = _threading.Thread(
+            target=lambda: first.update(agent.ask("old question", "c1")))
+        t1.start()
+        self.assertTrue(gw.entered.wait(5), "the old turn never started")
+
+        second: dict = {}
+        t2 = _threading.Thread(
+            target=lambda: second.update(agent.ask("new question", "c1")))
+        t2.start()
+        _time.sleep(0.4)          # the new ask preempts, waits on the lock
+        gw.release.set()          # the old turn's call returns; cancel wins
+        t1.join(10)
+        t2.join(10)
+
+        self.assertFalse(t1.is_alive() or t2.is_alive())
+        self.assertEqual(first.get("type"), "interrupted")
+        self.assertEqual(second.get("outcome"), "ANSWERED")
+        self.assertIn("reply 2", second.get("text", ""))

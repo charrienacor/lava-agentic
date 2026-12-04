@@ -1,6 +1,6 @@
 """GitHub: github_repo — create, get, list, fork, delete via the API.
 
-Straight from ``tools-plan.txt``. Stdlib urllib against api.github.com;
+Stdlib urllib against api.github.com;
 the token comes from GITHUB_TOKEN (or LAVA_GITHUB_TOKEN — never a
 hard-coded value, never echoed back in results).
 

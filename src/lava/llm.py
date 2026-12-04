@@ -48,8 +48,21 @@ _MAX_INLINE_CHARS = 20_000          # prompts are bounded; answers too
 _MIN_OUTPUT_TOKENS = 4096           # thinking shares the budget — see
                                     # the module docstring; a smaller
                                     # cap yields EMPTY completions
-_RETRY_HTTP = {429, 500, 502, 503, 504}   # transient; one retry each
-_RETRY_BACKOFF_S = 1.5
+_RETRY_HTTP = {429, 500, 502, 503, 504}   # transient; ONE retry each (the
+                                          # documented contract), then the
+                                          # next model — and a full-chain
+                                          # rescue pass before the turn dies
+_RETRY_MAX = 2                            # attempts per model (1 + 1 retry)
+_RETRY_BACKOFF_S = 1.5                    # 5xx / malformed: short
+_RATE_BACKOFF_S = 6.0                     # 429 and 503 are capacity/quota:
+                                          # a 1.5s retry lands in the same
+                                          # window and fails again — the
+                                          # observed chain-death (503 is
+                                          # "overloaded", not "broken")
+_RATE_CODES = frozenset({429, 503})
+_CHAIN_RESCUE_S = 8.0                     # every model failed on transient
+                                          # errors: one whole-chain pass
+                                          # after this sleep, then give up
 
 
 class LLMUnavailable(RuntimeError):
@@ -72,7 +85,7 @@ class LLMGateway:
     # ------------------------------------------------------------------ #
 
     def chat(self, messages: list[dict], *, system: str = "",
-             max_tokens: int = 2048) -> str:
+             max_tokens: int = 2048, json_mode: bool = False) -> str:
         """A multi-turn conversation -> the next assistant message.
 
         ``messages`` is a list of ``{"role": "user"|"assistant",
@@ -81,6 +94,10 @@ class LLMGateway:
         Maps onto Gemini's ``contents`` (``assistant`` -> ``model``),
         with the same primary-then-fallback chain and the same
         "no completion is a failure" extraction as ``complete``.
+        ``json`` asks the API to constrain the candidate to JSON
+        (``responseMimeType``) — the loop's decision protocol is one
+        JSON object, and the observed ``MALFORMED_RESPONSE`` deaths are
+        the model garbling exactly that: constrained, they mostly stop.
         """
         contents = []
         for m in messages:
@@ -89,7 +106,7 @@ class LLMGateway:
             if text:
                 contents.append({"role": role,
                                  "parts": [{"text": text}]})
-        return self._chain(contents, system, max_tokens)
+        return self._chain(contents, system, max_tokens, json_mode=json_mode)
 
     def complete(self, prompt: str, *, system: str = "",
                  max_tokens: int = 1024) -> str:
@@ -128,50 +145,117 @@ class LLMGateway:
                            models=self.config.llm_vlm_models)
 
     def _chain(self, contents: list[dict], system: str,
-               max_tokens: int, models: tuple[str, ...] | None = None) -> str:
+               max_tokens: int, models: tuple[str, ...] | None = None,
+               json_mode: bool = False) -> str:
         """The model chain around one request body: each model in turn,
-        a 5xx/429 retried once, until one answers. ``models`` overrides
-        the configured chain (the vision chain rides the same mechanics)."""
+        transient errors (5xx, 429, a dropped connection, an empty or
+        malformed completion) retried before the next model, until one
+        answers. When EVERY model died on transient errors — the
+        observed chain-death: one model's malformed candidate, the rest
+        rate-limited — ONE rescue pass walks the chain again after a
+        quota window's sleep; a second would just be slow. ``models``
+        overrides the configured chain (the vision chain rides the same
+        mechanics)."""
         if not self.available:
             raise LLMUnavailable("no LLM API key configured")
         chain = models if models else self.config.llm_models
         errors: list[str] = []
-        for model in chain:
-            for attempt in (1, 2):              # 2nd try: 5xx/429 only
-                try:
-                    text = self._call(model, contents, system, max_tokens)
-                except urllib.error.HTTPError as exc:
-                    if exc.code in _RETRY_HTTP and attempt == 1:
-                        log.warning("LLM %s failed (HTTP %d); retrying",
-                                    model, exc.code)
-                        time.sleep(_RETRY_BACKOFF_S)
-                        continue
-                    errors.append(f"{model}: {exc}")
-                    log.warning("LLM %s failed (%s); trying fallback",
-                                model, exc)
-                    break                       # next model
-                except (OSError, ValueError) as exc:
-                    errors.append(f"{model}: {exc}")
-                    log.warning("LLM %s failed (%s); trying fallback",
-                                model, exc)
-                    break                       # next model
-                self.last_model = model
-                return text
+        transient = False                     # any retryable cause seen?
+        no_extras: set[str] = set()           # models that rejected the
+                                              # optional generation fields
+        for pass_no in (1, 2):
+            if pass_no == 2:
+                if not transient:
+                    break      # every model said NO decisively; more
+                               # passes would repeat the same refusals
+                log.warning("LLM chain exhausted on transient errors; "
+                            "one rescue pass in %.0fs", _CHAIN_RESCUE_S)
+                time.sleep(_CHAIN_RESCUE_S)
+                errors = []
+            for model in chain:
+                for attempt in range(1, _RETRY_MAX + 1):
+                    try:
+                        text = self._call(model, contents, system,
+                                          max_tokens, json_mode=json_mode,
+                                          plain=model in no_extras)
+                    except urllib.error.HTTPError as exc:
+                        if exc.code == 400 and model not in no_extras and \
+                                (json_mode or
+                                 getattr(self.config,
+                                         "llm_thinking_budget", None)
+                                 is not None):
+                            # this model rejects an optional field: one
+                            # plain retry (no responseMimeType, no
+                            # thinking cap) before the chain moves on
+                            no_extras.add(model)
+                            log.warning("LLM %s rejected the optional "
+                                        "generation fields (HTTP 400); "
+                                        "retrying without them", model)
+                            continue
+                        if exc.code in _RETRY_HTTP:
+                            transient = True    # a quota window or a
+                                                # provider hiccup — the
+                                                # chain may clear it
+                        if exc.code in _RETRY_HTTP and \
+                                attempt < _RETRY_MAX:
+                            wait = (_RATE_BACKOFF_S
+                                    if exc.code in _RATE_CODES
+                                    else _RETRY_BACKOFF_S)
+                            log.warning("LLM %s failed (HTTP %d); "
+                                        "retrying in %.1fs",
+                                        model, exc.code, wait)
+                            time.sleep(wait)
+                            continue
+                        errors.append(f"{model}: {exc}")
+                        log.warning("LLM %s failed (%s); trying fallback",
+                                    model, exc)
+                        break                   # next model
+                    except (OSError, ValueError) as exc:
+                        transient = True        # a dropped connection or
+                                                # a malformed/empty
+                                                # candidate is the model's
+                                                # bad second, not its
+                                                # verdict — retry it
+                        if attempt < _RETRY_MAX:
+                            log.warning("LLM %s failed (%s); retrying",
+                                        model, exc)
+                            time.sleep(_RETRY_BACKOFF_S)
+                            continue
+                        errors.append(f"{model}: {exc}")
+                        log.warning("LLM %s failed (%s); trying fallback",
+                                    model, exc)
+                        break                   # next model
+                    self.last_model = model
+                    return text
         raise LLMUnavailable("; ".join(errors) or "no model answered")
 
     def _call(self, model: str, contents: list[dict], system: str,
-              max_tokens: int) -> str:
+              max_tokens: int, json_mode: bool = False,
+              plain: bool = False) -> str:
         url = self.config.llm_api_url.format(model=model)
         # the floor is load-bearing: thinking tokens count against
         # maxOutputTokens, so a tight cap returns an EMPTY completion
         # (finishReason MAX_TOKENS, no parts) — never a cheap win
         budget = max(int(max_tokens), _MIN_OUTPUT_TOKENS)
+        generation: dict = {
+            "temperature": self.config.llm_temperature,
+            "maxOutputTokens": budget,
+        }
+        if not plain:
+            # OPTIONAL fields, each with a plain-retry safety in _chain:
+            # a model that rejects one (HTTP 400) is retried without the
+            # extras rather than dropped from the chain
+            if json_mode:
+                generation["responseMimeType"] = "application/json"
+            cap = getattr(self.config, "llm_thinking_budget", None)
+            if cap is not None:
+                # thinking is bounded, never disabled (a 0 budget is an
+                # INVALID_ARGUMENT on these models)
+                generation["thinkingConfig"] = {
+                    "thinkingBudget": max(1, int(cap))}
         body: dict = {
             "contents": contents,
-            "generationConfig": {
-                "temperature": self.config.llm_temperature,
-                "maxOutputTokens": budget,
-            },
+            "generationConfig": generation,
         }
         if system:
             body["systemInstruction"] = {"parts": [{"text": system}]}

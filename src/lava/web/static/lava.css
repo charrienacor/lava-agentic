@@ -4,8 +4,7 @@
  * --radius scale, button/input/badge styles) are plain CSS. The
  * decorative lava art is one static inline SVG (lava-bg) behind the app:
  * no canvas, no rAF loops; the only animations are CSS transforms and
- * opacity (the mic button's breathing waveform bars), disabled under
- * reduced motion.
+ * opacity, disabled under reduced motion.
  *
  * Budget rules: one self-hosted variable font (Figtree woff2, 27 KB,
  * wght 300-900).
@@ -50,6 +49,10 @@
 
   --font-sans: "Figtree", system-ui, -apple-system, "Segoe UI", Roboto,
                "Helvetica Neue", Arial, sans-serif;
+  /* what inline code, fenced blocks and the markup "mono" token use
+     (markup.js's STYLE_TOKENS point here) */
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas,
+               "Liberation Mono", monospace;
 }
 
 * { box-sizing: border-box; }
@@ -590,8 +593,8 @@ body {
 /* ---- agent progress: the loop's live narration ----------------------- */
 /* The agentic loop thinks out loud, one short line at a time ("Checking
    the indexed documents for the revenue figures."). Rendered above the
-   typing dots while the turn runs, spoken by the duplex voice session,
-   and cleared when the answer (or the interrupt) lands — this line and
+   typing dots while the turn runs, and cleared when the answer (or the
+   interrupt) lands — this line and
    the answer are the whole live view of a turn: tool calls render
    nowhere in this UI, on purpose. */
 
@@ -691,13 +694,15 @@ body {
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 /* the dock's control order is pinned, not incidental: +, input, mic, send.
-   The explicit `order` values keep the send button to the RIGHT of the mic
-   even if the buttons' DOM order is ever shuffled — the visual layout is
-   the contract, the markup order is an implementation detail. */
+   The explicit `order` values keep the send button to the RIGHT of the
+   plus button even if the buttons' DOM order is ever shuffled — the
+   visual layout is the contract, the markup order is an implementation
+   detail. The mic slots between the text and the send (the reference
+   sheet's layout). */
 .composer > * { order: 10; }
 #plus-btn { order: 1; }
 #input    { order: 2; }
-#mic      { order: 3; }
+#mic-btn  { order: 3; }
 #send     { order: 4; }
 .composer:focus-within {
   border-color: rgba(255, 122, 46, 0.65);
@@ -736,61 +741,94 @@ body {
 .cbtn:hover { background: #2e1c15; color: var(--foreground); }
 .cbtn:disabled { opacity: 0.5; cursor: default; }
 
-/* mic — the full-duplex design's three states, one button:
-     IDLE          a bare outline mic, no disc, on the pill;
-     LISTENING     the button fills orange and the glyph becomes a live
-                   waveform: seven white bars, rounded ends, center
-                   tallest, breathing like a level meter;
-     LAVA SPEAKING the waveform STAYS — still listening, because a
-                   barge-in is the point of full duplex (only the
-                   tooltip says whose voice is in the air).
-   No mode popover, no separate panel: the button IS the state. */
-.btn-mic {
+/* ---- full duplex: the mic button's two faces -------------------------- */
+/* Rest: NO disc — a transparent ghost button, just the mic glyph
+   (the pill already has two circles; the resting mic is not a third).
+   The glyph runs a size larger than the plus icon (22px vs 17px — the
+   mic is the dock's one audio control; it reads as the primary action
+   it is). On: the same circle as Send — the same 48px box, the same
+   orange, the same hover — carrying the animated white waveform
+   instead of the plane. The box is a constant 48px in both states so
+   the toggle never reflows the pill; at rest those 48px are invisible
+   (there is no disc to see), on click the disc fades in in place. The
+   face swap itself is a crossfade between two absolutely-positioned
+   faces. */
+
+.mic-btn {
   width: 48px; height: 48px;
-  background: transparent;      /* bare glyph, like the design's idle bar */
-  color: var(--foreground);
-  border: none;
-  box-shadow: none;
+  background: transparent;
+  color: #d6ccc4;
 }
-.btn-mic:hover {
-  background: #241713;
+.mic-btn:hover { background: transparent; color: var(--foreground); }
+
+.mic-btn .face {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 0.18s, transform 0.18s;
 }
-.btn-mic.listening {
+.mic-btn .face-mic { opacity: 1; transform: scale(1); }
+.mic-btn .face-wave { opacity: 0; transform: scale(0.55); }
+
+/* ON: Send's own circle — the exact size, color and hover of the send
+   button, holding the waveform instead of the plane. No halo, no
+   speaking variant: on is just the send-button look */
+.app.fdx-on .mic-btn {
   background: var(--orange);
   color: #ffffff;
 }
-.btn-mic.listening:hover { background: #ff6f38; }
+.app.fdx-on .mic-btn:hover { background: #ff6f38; }
+.app.fdx-on .mic-btn .face-mic { opacity: 0; transform: scale(0.55); }
+.app.fdx-on .mic-btn .face-wave { opacity: 1; transform: scale(1); }
 
-/* the two glyphs crossfade in place: mic out, waveform in */
-.btn-mic .ic-mic, .btn-mic .ic-wave {
-  position: absolute;
-  transition: opacity 0.18s, transform 0.18s;
+/* the waveform: bars of varied heights, symmetric around the center
+   (tall in the middle, tapering at the edges — the reference's live
+   equalizer look). Seven 3.5px bars + six 3px gaps = 43.5px, inside
+   the 48px button (sized with the mic's own larger glyph). Animation
+   only while the mode is ON; each bar bounces between its own
+   --h-lo/--h-hi on its own phase (--d), so the bars never move as
+   one block */
+.wave {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
 }
-.btn-mic .ic-wave { opacity: 0; transform: scale(0.6); }
-.btn-mic.listening .ic-mic { opacity: 0; transform: scale(0.6); }
-.btn-mic.listening .ic-wave { opacity: 1; transform: scale(1); }
+.wave span {
+  display: block;
+  width: 3.5px;
+  border-radius: 2px;
+  background: currentColor;
+  height: 40%;
+}
+@keyframes wave-bounce {
+  0%   { height: var(--h-lo); }
+  60%  { height: var(--h-hi); }
+  100% { height: var(--h-lo); }
+}
+.app.fdx-on .wave span {
+  animation: wave-bounce var(--t) ease-in-out var(--d) infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .app.fdx-on .wave span { animation: none; }
+}
 
-/* the live waveform: each bar breathes around its own center, staggered
-   left to right so the disc reads as an active level meter. The static
-   heights keep the design's silhouette (short → tallest center → short)
-   at every frame — scaleY multiplies, never reorders */
-.btn-mic.listening .ic-wave rect {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: wave-bar 1.2s ease-in-out infinite;
+/* the fdx status line: live transcripts under the composer while the
+   voice mode runs (fdx.js writes it; hidden when the mode is off) */
+.fdx-line {
+  padding: 6px 14px 2px;
+  font-size: 12.5px;
+  color: #8a8580;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.btn-mic.listening .ic-wave rect:nth-child(2) { animation-delay: 0.10s; }
-.btn-mic.listening .ic-wave rect:nth-child(3) { animation-delay: 0.20s; }
-.btn-mic.listening .ic-wave rect:nth-child(4) { animation-delay: 0.30s; }
-.btn-mic.listening .ic-wave rect:nth-child(5) { animation-delay: 0.40s; }
-.btn-mic.listening .ic-wave rect:nth-child(6) { animation-delay: 0.50s; }
-.btn-mic.listening .ic-wave rect:nth-child(7) { animation-delay: 0.60s; }
-@keyframes wave-bar {
-  0%, 100% { transform: scaleY(0.62); }
-  50%      { transform: scaleY(1); }
-}
+.fdx-line[hidden] { display: none; }
 
-/* send: orange circle, white plane; stop square uses the UI black */
+/* send: orange circle, white plane; the stop square is white too —
+   one color for both glyphs, read against the same orange */
 .btn-send {
   position: relative;
   width: 48px; height: 48px;
@@ -813,14 +851,14 @@ body {
   transition: opacity 0.15s, transform 0.15s;
 }
 .btn-send .ic-stop { opacity: 0; transform: scale(0.6); }
-.app.busy .btn-send { background: var(--orange); color: var(--background); }
+.app.busy .btn-send { background: var(--orange); color: #ffffff; }
 .app.busy .btn-send:hover { background: #ff6f38; }
 .app.busy .btn-send .ic-send { opacity: 0; transform: scale(0.6); }
 .app.busy .btn-send .ic-stop { opacity: 1; transform: scale(1); }
 /* the answer is being read aloud (audio playback / speech generation):
    same stop affordance, same orange — the button reads Stop for
    anything ongoing, generation or speech, and clicking it silences it */
-.app.speaking .btn-send { background: var(--orange); color: var(--background); }
+.app.speaking .btn-send { background: var(--orange); color: #ffffff; }
 .app.speaking .btn-send:hover { background: #ff6f38; }
 .app.speaking .btn-send .ic-send { opacity: 0; transform: scale(0.6); }
 .app.speaking .btn-send .ic-stop { opacity: 1; transform: scale(1); }
