@@ -1913,15 +1913,17 @@ def _is_corpus_gap(answer: dict) -> bool:
 
 def _llm_down_answer(gap: dict, exc: LLMUnavailable) -> dict:
     """What the turn says when the model chain died before it and the
-    rules path's own miss is all there is: WHAT ACTUALLY FAILED —
-    every model and its reason, straight from the gateway chain's
-    exception, at runtime — in place of the gap answer's claim that
-    the corpus doesn't cover the ask. The files may well cover it;
-    what's missing is the smart path, and the gap text would send the
-    user hunting for a document that is already indexed. The WORDS
-    live in prompts.yaml (``llm_unavailable_answer``, validated at
-    boot like every prompt key — nothing user-facing is written here);
-    the FACTS (``{failures}``) are this turn's. The outcome is ERROR,
+    rules path's own miss is all there is: in place of the gap
+    answer's claim that the corpus doesn't cover the ask. The files
+    may well cover it; what's missing is the smart path, and the gap
+    text would send the user hunting for a document that is already
+    indexed. The WORDS live in prompts.yaml (``llm_unavailable_answer``,
+    validated at boot like every prompt key — nothing user-facing is
+    written here); the user-facing words carry NO model-service
+    internals (no model names, HTTP codes or finish reasons — those
+    live in the log and the trace), and the shipped template uses no
+    ``{failures}`` slot — the replace below keeps it available to a
+    rewording that ever wants the reasons back. The outcome is ERROR,
     so the turn never replays (``_is_answered_turn``): a service
     outage is transient, and its answer must not freeze over a
     recovered world — a refusal's discipline."""
@@ -1942,11 +1944,12 @@ def _web_down_answer(answer: dict, exc: LLMUnavailable,
     composer's unreadable/unfetchable concession would claim the pages
     could not be read when in fact NO page was ever attempted (the
     model service died between the search and the first fetch). The
-    honest words name the service failure ({failures}, the gateway
-    chain's own exception) and keep the leads visible ({count}, {name}
-    — the search's own data, not re-derived); the outcome is ERROR, so
-    a transient outage's answer never freezes into the replay store
-    (``_is_answered_turn`` skips ERROR)."""
+    words keep the leads visible ({count}, {name} — the search's own
+    data, not re-derived) and, like ``llm_unavailable_answer``, carry
+    NO model-service internals (the {failures} slot exists but the
+    shipped words don't use it — the reasons live in the log); the
+    outcome is ERROR, so a transient outage's answer never freezes
+    into the replay store (``_is_answered_turn`` skips ERROR)."""
     sr = results.get("search")
     hits = (sr.data or {}).get("results") or [] if sr is not None else []
     top = hits[0] if hits else {}

@@ -90,8 +90,10 @@ class LlmDownAnswerTest(unittest.TestCase):
         self.assertEqual(answer["type"], "answer")
         self.assertEqual(answer["outcome"], "ERROR")
         self.assertEqual(answer["planner"], "rules")
-        self.assertIn(str(CHAIN_DOWN), answer["text"])
-        # the gap text's claim is the lie being pinned closed
+        self.assertIn("model service is unreachable", answer["text"])
+        # the per-model failure details stay out of the chat (log/trace
+        # carry them); the gap text's claim is the lie being pinned closed
+        self.assertNotIn(str(CHAIN_DOWN), answer["text"])
         self.assertNotIn("covers that", answer["text"])
         self.assertNotIn("Add the document", answer["text"])
 
@@ -127,22 +129,28 @@ class LlmDownAnswerTest(unittest.TestCase):
         self.assertEqual(answer["text"],
                          f"WORDS FROM THE FILE ({CHAIN_DOWN})")
 
-    def test_the_failures_follow_the_exception_not_the_code(self):
+    def test_the_failures_stay_out_of_the_answer(self):
+        # the user-facing words carry NO model-service internals: the
+        # reasons (model names, HTTP codes, finish reasons) live in the
+        # log and the trace — a person reading the chat never sees them
         other = LLMUnavailable("model-x: no completion in response: "
                                "'parts' (finishReason MALFORMED_RESPONSE)")
         agent = Agent(build_registry(), EventBus(), self.corpus,
                       workspace=self.workspace,
                       gateway=FakeGateway(replies=[other]))
         answer = agent.ask(UNCOVERED, "c1")
-        self.assertIn(str(other), answer["text"])
-        self.assertNotIn("gemini", answer["text"])
+        self.assertNotIn(str(other), answer["text"])
+        self.assertNotIn("model-x", answer["text"])
+        self.assertIn("model service is unreachable", answer["text"])
 
     def test_the_prompt_key_is_validated_at_boot(self):
-        # the shipped template carries the one slot, so the facts can
-        # never be silently dropped by a rewording that loses it
+        # the shipped template carries NO {failures} slot: the
+        # user-facing words never expose model-service internals (the
+        # runtime still fills the slot if a rewording ever wants it)
         self.assertIn("llm_unavailable_answer", PROMPT_KEYS)
         template = load_prompts()["llm_unavailable_answer"]
-        self.assertIn("{failures}", template)
+        self.assertNotIn("{failures}", template)
+        self.assertNotIn("finishReason", template)
 
     # -- the same honesty on the loop's own degrade path ----------------- #
 
@@ -162,7 +170,8 @@ class LlmDownAnswerTest(unittest.TestCase):
         answer = agent.ask(UNCOVERED, "c1")
         self.assertEqual(answer["planner"], "agentic")
         self.assertEqual(answer["outcome"], "ERROR")
-        self.assertIn(str(CHAIN_DOWN), answer["text"])
+        self.assertIn("model service is unreachable", answer["text"])
+        self.assertNotIn(str(CHAIN_DOWN), answer["text"])
         self.assertNotIn("Add the document", answer["text"])
 
     # -- a transient outage must not freeze over a recovered world ------- #
