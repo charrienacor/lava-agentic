@@ -494,7 +494,9 @@ PROMPT_KEYS = ("triage_changing", "agentic_system", "agentic_now_line",
                "web_answer_stale",
                "web_answer_date_note", "web_answer_page_mute",
                "web_answer_unreadable", "web_answer_unfetchable",
-               "web_answer_service_down")
+               "web_answer_service_down",
+               "deliverable_offered", "deliverable_written",
+               "deliverable_failed")
 
 _SETTINGS_CACHE: dict[str, tuple[int, dict]] = {}
 _PROMPTS_CACHE: dict[str, tuple[int, dict]] = {}
@@ -738,11 +740,9 @@ _S = settings()        # the dataclass defaults ARE the file's values —
 
 # the chain the shipped settings.yaml carries (kept here as the
 # bare-Config default — a test pins file and constant together)
-_DEFAULT_LLM_MODELS = ("gemini-3.5-flash-lite",   # fast, cheap, everyday
-                       "gemini-4-hydrogen",       # stronger, agentic
-                       "gemini-3.8-flash",        # stable last resort
-                       "gemini-3.6-flash",        # capacity alternates:
-                       "gemini-3.7-flash")        # free-tier 503 waves
+_DEFAULT_LLM_MODELS = ("gemini-4-hydrogen",         # stronger, agentic:
+                                                # the primary model
+                       "gemini-3.5-flash-lite")   # fast, cheap: fallback
 
 
 def _as_bool(value, default: bool = True) -> bool:

@@ -348,6 +348,20 @@ class Agent:
                             load_prompts()["web_escalation_lead"].rstrip()
                             + " " + web_answer["text"])
                         answer = web_answer
+            # The deliverable discipline: a report-shaped ask (a summary,
+            # an analysis — a DOCUMENT contract, lava.decompose) ends in
+            # a FILE, not chat text alone. POST-composition, so the file
+            # carries the finished answer (the extractive sentences, the
+            # computed stats) rather than a promise of one; the write and
+            # the send run through the same registry as every other call
+            # — the trace and the Sources discipline stay one story.
+            # Rules path only: the agentic loop carries the same policy
+            # in its system prompt (prompts.yaml, "DELIVERABLES ARE
+            # FILES") and composes its own file-words — a second writer
+            # here would duplicate its deliverable, not back it up
+            if not cancel.is_set():
+                answer = self._deliverable_step(question, ctx, cancel,
+                                                trace, results, seq, answer)
             # the model chain died before this turn and the rules path's
             # own miss is all it produced: the honest service error,
             # never the gap answer's "nothing covers that" (the smart
@@ -472,11 +486,116 @@ class Agent:
         read = {"path": CORPUS_TOP, "limit": 6000}
         if q.constraints.get("doc"):
             return [("local_search", {"query": q.queries[0], "limit": 6}),
-                    ("read_file", dict(read))]
+                    ("read_file", read)]
         for alt in requeries(q, _ran_queries(results)):
             return [("local_search", {"query": alt, "limit": 6}),
-                    ("read_file", dict(read))]
+                    ("read_file", read)]
         return []
+
+    def _deliverable_step(self, question: str, ctx: ToolContext,
+                          cancel: threading.Event, trace: list[dict],
+                          results: dict[str, ToolResult], seq: int,
+                          answer: dict) -> dict:
+        """The deliverable discipline, rules-path half: a report-shaped
+        ask (a DOCUMENT contract — a summary, an analysis) ends in a
+        FILE, written through the same registry as every other call and
+        offered to the browser, with the file NAMED in the answer.
+
+        POST-composition by design (see ``_ask_locked``): the report's
+        content is the FINISHED answer — extractive sentences and
+        their citations for a prose ask, the analyzer's computed stats
+        for a tabular one — never a promise of work still pending. The
+        format follows the content, never one default: numbers the
+        analyzer actually computed → write_xlsx (a real workbook); an
+        ask that names a sheet format ("put the findings in a
+        spreadsheet") → write_xlsx of the findings, a row per sentence
+        with its source; everything else → write_file, a markdown
+        report. An ask whose answer never materialized (a named gap, a
+        refusal, an error) ships no file at all — a report of nothing
+        is noise, not a deliverable.
+        Honest degradation at every seam: a write that fails keeps the
+        chat answer and says so; a send with no browser to offer to
+        keeps the file and says THAT. The closing lines are
+        prompts.yaml's (deliverable_offered / _written / _failed) —
+        tone in the file, facts from the tools, as everywhere else.
+        """
+        d = decompose(question)
+        if d.contract != "document":
+            return answer          # not a report ask — nothing to write
+        if results.get("send_file") is not None:
+            # this turn already delivered its file (the manifest send,
+            # a named-file send) and composed its own closing line — a
+            # second writer here would overwrite the delivery, not
+            # supplement it
+            return answer
+        if (answer.get("type") != "answer"
+                or answer.get("outcome") not in ("ANSWERED", "WEB_ANSWERED")
+                or answer.get("verdict") in ("UNSUPPORTED", "UNSAFE")
+                or not str(answer.get("text") or "").strip()):
+            # nothing materialized to report on: a named gap, a refusal
+            # or an interrupted turn ships no file — a report of nothing
+            # is noise, not a deliverable. (verdict None is admitted: a
+            # bash turn's analyze answer carries one, and its computed
+            # numbers are this step's whole point)
+            return answer
+        analysis = ""
+        bash = results.get("bash")
+        if bash is not None and bash.ok:
+            analysis = str((bash.data or {}).get("stdout") or "")
+        prompts = load_prompts()
+        text = str(answer["text"]).rstrip()
+        # the writer each shape lands through, decided with the shape
+        writer = "write_file"
+        try:
+            findings = _findings_rows(answer)
+            if analysis.strip():
+                path = _report_path(d, ".xlsx")
+                writer = "write_xlsx"
+                plan = [("write_xlsx", _analysis_workbook(path, analysis)),
+                        ("send_file", {"path": path})]
+            elif _SHEET_WORDS_RE.search(question or "") and \
+                    len(findings) > 1:
+                path = _report_path(d, ".xlsx")
+                writer = "write_xlsx"
+                plan = [("write_xlsx",
+                         {"path": path, "sheets": [{
+                             "name": "findings", "header": True,
+                             "rows": findings,
+                             "widths": [80, 32]}]}),
+                        ("send_file", {"path": path})]
+            else:
+                path = _report_path(d, ".md")
+                plan = [("write_file",
+                         _markdown_report(question, answer, path)),
+                        ("send_file", {"path": path})]
+            seq = self._execute(plan, ctx, cancel, trace, results, seq)
+        except InterruptedError:
+            raise                    # the Stop click outranks the file
+        except Exception as exc:     # a report must never 500 the turn
+            log.warning("deliverable step failed: %s", exc, exc_info=True)
+            answer["text"] = (text + " " +
+                              prompts["deliverable_failed"].format(
+                                  why=str(exc) or "see the trace"))
+            return answer
+        # the file's own word for what happened, from the tools' results
+        written = results.get(writer)
+        sent = results.get("send_file")
+        try:
+            size = (ctx.workspace / path).stat().st_size
+        except OSError:
+            size = 0
+        if written is not None and written.ok:
+            line = prompts["deliverable_offered"] if \
+                (sent is not None and sent.ok) else \
+                prompts["deliverable_written"]
+            closing = line.format(name=path, bytes=f"{size:,}")
+            answer["text"] = f"{text} {closing}"
+        else:
+            why = str((written.data or {}).get("error", "see the trace")) \
+                if written is not None else "the write never ran"
+            answer["text"] = (text + " " +
+                              prompts["deliverable_failed"].format(why=why))
+        return answer
 
     def _pre_triage(self, question: str, ctx: ToolContext,
                     chat_id: str | None) -> dict | None:
@@ -892,6 +1011,50 @@ def _needs_clarification(question: str) -> bool:
     return len(d.terms) <= 3
 
 
+# the vocabulary of the DELIVERY itself — the nouns that name the
+# deliverable, the verbs that carry it, the formats it lands as. An ask
+# made ONLY of these words ("send me the report") has no subject to
+# report ON; a real subject ("give me a summary of the guide") survives
+# the filter and is a content ask whose FILE is written after
+# composition (the deliverable step), not this file's blind manifest
+# send. One set answers two questions: does the ask have a subject, and
+# what does the subject contribute to the report's own filename.
+_DELIVERY_WORDS = frozenset(
+    "report summary summarize summarise analysis analyze analyse "
+    "breakdown writeup write overview digest briefing tldr "
+    "send ship export download give file document markdown "
+    "spreadsheet excel workbook xlsx csv doc docx docs word "
+    "please new make create produce generate put".split())
+
+# the sheet-format words — an ask that names its deliverable a
+# spreadsheet wants its findings as a workbook, not prose (the loop
+# path gets the same policy as its prompt contract: "an ask that names
+# its format gets that format"). Deliberately EXCLUDES a bare
+# "sheet"/"sheets": "summarize sheet 2" names a PART of a source, not
+# the deliverable's format — the trap of one word doing two jobs.
+_SHEET_WORDS_RE = re.compile(
+    r"\bspreadsheet\b|\bexcel\b|\bworkbook\b|\bxlsx\b|\bcsv\b", re.I)
+
+
+def _subject_terms(d: Question) -> list[str]:
+    """The ask's content terms minus the delivery vocabulary — the
+    subject a report is ABOUT (``d`` already decomposed). The terms are
+    lowercase and alnum, so a dash join of them is a filename by
+    construction, not by escaping."""
+    return [t for t in d.terms if t not in _DELIVERY_WORDS]
+
+
+def _reports_on_a_subject(question: str) -> bool:
+    """The send branch's guard: a delivery verb over a document-shaped
+    ask WITH a subject ("give me a summary of the guide") is a content
+    ask — retrieve, compose, THEN write the file. The delivery ask with
+    no subject ("send me the report") is not: there is nothing to
+    summarize, and the corpus manifest IS that ask's report (the
+    existing branch keeps it)."""
+    d = decompose(question or "")
+    return d.contract == "document" and bool(_subject_terms(d))
+
+
 # the rows _pre_triage scans: the whole capped store (an old ask and its
 # answer are as replayable as the last one)
 _MAX_TRIAGE_TURNS = 40
@@ -1091,15 +1254,24 @@ def plan_tools(question: str, ctx: ToolContext) -> list[tuple[str, dict]]:
                                      f"{_shq(str(csv))}"}),
             ]
     # --- ship a file to the browser ----------------------------------- #
+    # Three delivery shapes, strongest first: the ask NAMES the file it
+    # wants ("send me red.png" — the artifact itself, whatever words
+    # ride along); the ask is a delivery with NO subject ("send me the
+    # report" — the corpus manifest IS that ask's report); the ask is a
+    # delivery verb over a SUBJECT ("give me a summary of the guide") —
+    # a content ask whose FILE is written after composition (the
+    # deliverable step, Agent._deliverable_step), not a blind manifest
+    # send, so it falls through to the workhorse below.
     if _SEND_RE.search(q):
         named = _FILE_NAME_RE.search(q)
         if named:
             return [("send_file", {"path": named.group(1)})]
-        return [
-            ("write_file", {"path": "report.md",
-                            "content": _corpus_report(ctx)}),
-            ("send_file", {"path": "report.md"}),
-        ]
+        if not _reports_on_a_subject(q):
+            return [
+                ("write_file", {"path": "report.md",
+                                "content": _corpus_report(ctx)}),
+                ("send_file", {"path": "report.md"}),
+            ]
     # --- the workhorse: decompose, then let the predicate drive -------- #
     # The four typed slots (lava.decompose): the PREDICATE picks the
     # retrieval strategy (Step 2), the CONSTRAINTS filter (a named doc
@@ -1222,6 +1394,100 @@ def _corpus_report(ctx: ToolContext) -> str:
             else "placeholder (unreadable)"
         lines.append(f"- {src['file']} — {note}")
     return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------- #
+# the deliverable builders — the rules path's report files                     #
+# --------------------------------------------------------------------------- #
+# A DOCUMENT-contract ask (a summary, an analysis — lava.decompose) ends in a
+# FILE (Agent._deliverable_step). These builders turn the FINISHED answer
+# into that file's write args — the content is what the turn actually found,
+# shaped for a reader holding the artifact, never a pointer back at the chat.
+
+def _report_path(d: Question, suffix: str) -> str:
+    """The deliverable's workspace filename: the ask's own subject
+    terms, dash-joined — "summarize the benefits guide" becomes
+    benefits-guide-report.md (the delivery words drop out: the name
+    describes WHAT was reported on, not THAT a report was asked for).
+    ``d`` already decomposed; a flat workspace name, the files tools'
+    own convention — the workspace is the deliverables' shelf."""
+    terms = _subject_terms(d)[:3]
+    slug = "-".join(terms)[:40].strip("-")
+    kind = "analysis" if suffix == ".xlsx" else "report"
+    return f"{slug}-{kind}{suffix}" if slug else f"{kind}{suffix}"
+
+
+def _markdown_report(question: str, answer: dict, path: str) -> dict:
+    """The prose report's write_file args: the ask (verbatim — the
+    report's own subject heading), the finished answer's sentences
+    exactly as the chat read them (markers and all), and the sources
+    the markers point at, numbered to match — a document that stands
+    alone in a reader. overwrite=true: a repeated report ask is a
+    re-ask — replace, never refuse."""
+    lines = [f"# {str(question or '').strip()}", ""]
+    body = re.sub(r"\s+", " ", str(answer.get("text") or "")).strip()
+    if body:
+        lines.append(body)
+        lines.append("")
+    cites = list(answer.get("citations") or [])
+    if cites:
+        lines.append("## Sources")
+        lines.append("")
+        lines.extend(f"{i}. {c}" for i, c in enumerate(cites, 1))
+    return {"path": path, "content": "\n".join(lines) + "\n",
+            "overwrite": True}
+
+
+def _analysis_workbook(path: str, stdout: str) -> dict:
+    """The analyzer's workbook — the computed stats as REAL cells, not
+    a text dump wearing a .xlsx name: every line the analyzer printed
+    becomes one row (the item it measured, the finding it printed —
+    extractive of the COMPUTATION, verbatim). The bash step wrote
+    nothing to disk; this is where the numbers become a file."""
+    rows = [["Item", "Finding"]]
+    for line in str(stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        item, sep, finding = line.partition(":")
+        if not sep:
+            continue
+        rows.append([item.strip() or "—", finding.strip() or "—"])
+    return {"path": path, "sheets": [{
+        "name": "analysis", "header": True, "rows": rows,
+        "widths": [28, 88]}]}
+
+
+def _findings_rows(answer: dict) -> list[list[str]]:
+    """The findings table's rows — a sheet-format ask's answer as a
+    workbook: one row per finding, the answer's OWN [n] marker resolved
+    to its source in the next column (the same numbers the chat's
+    citation renderer uses — one mapping, never two). Splitting happens
+    on the markers themselves, not on sentence boundaries: the
+    composer's markers trail their sentences inside one joined text,
+    and a sentence-splitter would strand every marker at the head of
+    the NEXT piece — a finding/source table that is wrong by one row,
+    every row. A marker that points past the citations list (or a tail
+    with no marker at all) leaves the source honestly empty; the
+    header row always ships, so an empty body is a zero-row table the
+    caller refuses to write."""
+    rows: list[list[str]] = [["Finding", "Source"]]
+    cites = list(answer.get("citations") or [])
+    text = re.sub(r"\s+", " ", str(answer.get("text") or "")).strip()
+    parts = re.split(r"\[(\d+)\]", text)
+    # parts runs chunk, marker, chunk, marker, …, trailing chunk; each
+    # chunk BEFORE a marker is one finding and that marker names it
+    for i in range(0, len(parts) - 1, 2):
+        finding = parts[i].strip()
+        if not finding:
+            continue
+        idx = int(parts[i + 1]) - 1
+        source = cites[idx] if 0 <= idx < len(cites) else ""
+        rows.append([finding, source])
+    if len(parts) > 1 and parts[-1].strip():
+        # text past the last marker — a finding with no source claimed
+        rows.append([parts[-1].strip(), ""])
+    return rows
 
 
 def _shq(value: str) -> str:

@@ -11,7 +11,10 @@ at BM25. It is four slots, and missing one is where answers drift:
     CONSTRAINTS   the scope — which document, which section, what time,
                   verbatim precision. They FILTER, they don't retrieve.
     CONTRACT      the answer's shape — a number, a list, steps, code, a
-                  citation. The composer grades candidates against it.
+                  citation, a document. The composer grades candidates
+                  against it; a DOCUMENT contract is bigger than a turn's
+                  text — the answer ships as a file (see
+                  ``Agent._deliverable_step``).
 
 And then three moves on top of the slots:
 
@@ -93,6 +96,23 @@ _CODE_RE = re.compile(r"\bcode\b|\bsnippet\b|\bscript\b|\bcommand\b|"
                       r"\bfunction\b|\bapi\b|\bregex\b", re.I)
 _CITATION_RE = re.compile(r"\bcite\b|\bsource\b|\breference\b|\bquote\b|"
                           r"\bwhere does it say\b", re.I)
+# a DOCUMENT contract — the ask whose answer's shape is a FILE (a
+# report, a summary, an analysis; or an ask that names the file itself:
+# "as a spreadsheet"). Checked LAST of the explicit shapes so the
+# sharper contracts win their overlaps ("list the report's findings"
+# wants a list; "cite the sources for the report" wants citations) —
+# and before the predicate-derived fallback, so "summarize X" never
+# degrades to "other". Detection here is the ONE vocabulary both
+# planners share: the rules path gates its deliverable step on it, and
+# the agentic path's prompt asks the same question of the same words.
+_DOCUMENT_RE = re.compile(
+    r"\b(summari[sz]e|summary|tl;?dr|analy[sz]e|analysis|report|"
+    r"breakdown|write[- ]up|overview|digest|briefing)\b|"
+    r"\bas (?:a |an )?(?:file|document|markdown|spreadsheet|excel|"
+    r"workbook|xlsx|csv|doc|docs|word file)\b|"
+    r"\bin (?:a |an )?(?:file|document|markdown|spreadsheet|excel|"
+    r"workbook|xlsx|csv)\b|"
+    r"\bto (?:a |an )?(?:file|markdown|spreadsheet|xlsx|csv)\b", re.I)
 
 # the constraints: scope words the retrieval can filter on (the doc) or
 # keep in the query (section, time), never lose to the stopwords. The
@@ -120,7 +140,8 @@ class Question:
     predicate: str = OPEN
     terms: list[str] = field(default_factory=list)    # content words, in order
     constraints: dict = field(default_factory=dict)   # doc/section/time/verbatim
-    contract: str = "other"     # number / list / steps / code / citation / other
+    contract: str = "other"     # number / list / steps / code / citation /
+                                # document / other
     sides: list[tuple[str, list[str]]] = field(default_factory=list)
     queries: list[str] = field(default_factory=list)
 
@@ -185,7 +206,8 @@ def decompose(question: str) -> Question:
 
     contract = "other"
     for name, pattern in (("list", _LIST_RE), ("code", _CODE_RE),
-                          ("citation", _CITATION_RE)):
+                          ("citation", _CITATION_RE),
+                          ("document", _DOCUMENT_RE)):
         if pattern.search(text):
             contract = name
             break

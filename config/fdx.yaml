@@ -52,12 +52,12 @@ stt:
 
 llm:
   # The fallback CHAIN, tried in order (same mechanics as settings.yaml's
-  # llm.models): gemini-3.5-flash-lite -> gemini-4-hydrogen ->
-  # gemini-3.8-flash. Swap models HERE; the code reads the list.
+  # llm.models): gemini-4-hydrogen -> gemini-3.5-flash-lite. Swap models
+  # HERE; the code reads the list.
   models:
-    - gemini-3.5-flash-lite     # fastest + cheapest: the everyday turns
-    - gemini-4-hydrogen         # stronger, takes over on failure
-    - gemini-3.8-flash          # the stable last resort
+    - gemini-4-hydrogen         # stronger, agentic: the primary (accuracy
+                                # preferred over latency, 2026-12-04)
+    - gemini-3.5-flash-lite     # fastest + cheapest: takes over on failure
   temperature: 0.4              # a voice wants a little more life than
                                 # the text agent's 0.02, still boring
                                 # enough to plan against reliably
@@ -89,7 +89,7 @@ turn:
   # (HTTP analyzer) scores end-of-turn probability on the audio; "http"
   # is its alias. "silence" = the classic VAD+silence fallback — kept
   # for offline runs and A/B, never the default.
-  endpointing: smart
+  endpointing: silence  # A/B on Pi 4: "smart" (Smart Turn v3) costs ~1.5 s CPU per scoring here; revert by setting back to "smart"
   # Smart Turn scores 0..1; commit the turn when confidence crosses this.
   smart_turn_threshold: 0.5
   # The VAD's own stop window: ms of silence before VAD reports "the

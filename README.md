@@ -215,7 +215,7 @@ code that answers each — is **[FDX-README.md](FDX-README.md)**.
 
 ## Tools
 
-Six groups, twenty-one tools, one registry — every call wrapped in an
+Eight groups, twenty-seven tools, one registry — every call wrapped in an
 envelope that stores oversized results by id instead of flooding the
 context window:
 
@@ -226,7 +226,48 @@ context window:
 | web | `search`, `fetch_content` |
 | documents | `local_search`, `index_documents` |
 | github | `github_repo` |
+| sheets | `sheet_info`, `sheet_read`, `sheet_csv` |
+| office | `write_xlsx`, `write_docx`, `write_pptx` |
 | memory | `context_status`, `note_write`, `note_read`, `result_read`, `result_grep` |
+
+**Spreadsheets are DATA, not text.** A workbook generated programmatically
+ships its formulas without cached results — the derived columns a question
+needs (`=K2+L2`, every Dashboard KPI) read as blanks under a naive
+`<v>`-only parser. The `sheets` group is a small Excel semantics engine —
+values, formulas, cross-sheet and whole-column references, the function
+set real workbooks use, short-circuit `IF`/`IFERROR`, Excel's
+comparison rules (a text date is never `< TODAY()`, so a planted defect
+survives faithfully instead of being silently "fixed") — that recomputes
+what the generator left unevaluated and says so when it cannot.
+`sheet_csv` exports a whole sheet with formulas evaluated for bash/python
+to aggregate, join and compute over. Parsing + evaluation runs once per
+workbook (path, mtime, size — and day: `TODAY()`-dependent cells must not
+be served stale), then lives in an in-process cache shared by tools and
+the indexer, mirrored to a best-effort disk pickle outside any corpus dir
+(`LAVA_SHEETS_CACHE` overrides; any failure — unwritable dir, corrupt
+pickle, engine version drift — silently falls back to re-evaluation).
+
+**Deliverables are FILES.** `write_xlsx` / `write_docx` / `write_pptx`
+produce real Office packages hand-rolled from the standard library — a
+scorecard an evaluator opens in Excel (typed cells, percent and peso
+currency formats, highlighted rows, frozen headers), a briefing in Word
+(headings, bullets, tables, `**bold**` runs), a deck in PowerPoint
+(title + bullet slides) — no dependencies, valid OOXML by construction.
+
+And a report-shaped ask — a summary, an analysis — ends in a file,
+whichever brain runs. The agentic loop carries it as a prompt contract
+(`config/prompts.yaml`, "DELIVERABLES ARE FILES": pick the format that
+fits the content — XLSX for numbers, calculations and tables,
+markdown for written reports, the file named in the answer, offered
+with `send_file`). The rules path writes the finished answer to the
+file after composing it, through the same registry and trace: prose
+findings → a markdown report (the ask as its heading, the sources
+numbered to match the citations); computed numbers → a real workbook of
+the analyzer's stats; a sheet-named ask → a findings workbook, a row
+per finding with its citation. The download card lands in the console
+and the answer names where the work landed — honest degradation when
+there is no browser to offer to (the file stays on disk, the answer
+says so) and no file when nothing materialized to report on.
 
 MCP servers add more — see the next section.
 

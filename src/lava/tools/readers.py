@@ -267,6 +267,35 @@ def _xlsx_sections(zf: zipfile.ZipFile) -> list[tuple[str, str]]:
     return sheets
 
 
+def _xlsx_sections_engine(path: Path) -> list[tuple[str, str]]:
+    """The same contract as ``_xlsx_sections`` — one section per sheet,
+    ``COL:value`` cells joined with tabs — but through the sheets
+    engine, so formula cells carry their EVALUATED value instead of a
+    blank. A workbook written programmatically (openpyxl et al.) ships
+    its derived columns as live formulas with no cached results; a
+    reader that only looks at ``<v>`` shows exactly the columns an
+    answer needs (Total Qty, Item Status, Stock Value...) as empty.
+    The engine recomputes them; what it cannot evaluate stays absent
+    from the row, exactly like an empty cell."""
+    from lava.tools.sheets import load_workbook, col_letters, _display
+    wb = load_workbook(path)
+    sheets: list[tuple[str, str]] = []
+    for name in wb.sheet_order:
+        ws = wb.sheets[name]
+        rows: list[str] = []
+        for r in range(1, ws.max_row + 1):
+            cells: list[str] = []
+            for c in range(1, ws.max_col + 1):
+                val = _display(ws.value(c, r))
+                if val:
+                    cells.append(f"{col_letters(c)}:{val}")
+            if cells:
+                rows.append("\t".join(cells))
+        if rows:
+            sheets.append((name, _cut("\n".join(rows))))
+    return sheets
+
+
 def _xlsx_sheet_order(zf: zipfile.ZipFile) -> list[str]:
     try:
         root = ElementTree.fromstring(zf.read("xl/workbook.xml"))
@@ -377,6 +406,26 @@ def extract_sections(path) -> Sections:
 
         if ext in ZIP_XML_EXTS:
             kind = ZIP_XML_EXTS[ext]
+            if kind == "xlsx":
+                # the engine, not the raw parser: evaluated formulas
+                try:
+                    sections = _xlsx_sections_engine(path)
+                except (zipfile.BadZipFile, OSError, ValueError):
+                    sections = []
+                if not sections:
+                    # unreadable by the engine (corrupt / pathological):
+                    # the raw reader is the honest fallback
+                    try:
+                        with zipfile.ZipFile(path) as zf:
+                            if zf.testzip() is not None:
+                                return Sections([], f"{kind}: corrupt member "
+                                                f"{zf.testzip()}")
+                            sections = _xlsx_sections(zf)
+                    except zipfile.BadZipFile:
+                        return Sections([], f"{kind}: not a zip-based file")
+                if not sections:
+                    return Sections([], f"{kind}: no readable content")
+                return Sections(sections, kind=kind)
             try:
                 with zipfile.ZipFile(path) as zf:
                     bad = zf.testzip()
@@ -384,8 +433,6 @@ def extract_sections(path) -> Sections:
                         return Sections([], f"{kind}: corrupt member {bad}")
                     if kind == "docx":
                         sections = _docx_sections(zf)
-                    elif kind == "xlsx":
-                        sections = _xlsx_sections(zf)
                     elif kind == "pptx":
                         sections = _pptx_sections(zf)
                     else:

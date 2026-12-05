@@ -6,8 +6,9 @@
 # no auto-restart, no supervision — every invocation is exactly one
 # run; restarting is your call, not the script's.
 #
-#   ./run.sh                 # console on 127.0.0.1:8000 + voice server
-#                            # (config/fdx.yaml: ws://127.0.0.1:8755)
+#   ./run.sh                 # console on 0.0.0.0:8000 + voice server on
+#                            # 0.0.0.0:8755 (LAN-visible; LAVA_HOST or
+#                            # LAVA_FDX_HOST=127.0.0.1 for a private run)
 #   ./run.sh fdx             # the voice server alone (foreground)
 #   LAVA_FDX=off ./run.sh    # the console alone, exactly as before
 #
@@ -23,6 +24,15 @@
 # GEMINI_API_KEY (LLM planner; without it the rule planner answers),
 # GITHUB_TOKEN (github_repo), GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
 # (Sign-In), GROQ_API_KEY (the fdx voice server's Whisper STT).
+
+# LAN-visible by default (a console you open from another machine's
+# browser): both servers bind 0.0.0.0 unless the environment says
+# otherwise — LAVA_HOST / LAVA_FDX_HOST still win, so
+# `LAVA_HOST=127.0.0.1 ./run.sh` is the private, localhost-only run.
+# Set HERE, before the port-free check and the launches read them.
+export LAVA_HOST="${LAVA_HOST:-0.0.0.0}"
+export LAVA_FDX_HOST="${LAVA_FDX_HOST:-0.0.0.0}"
+
 #
 # Setup is part of the run now: the core is stdlib-only and a checkout
 # still runs as-is, but ./run.sh also performs the one-time setup

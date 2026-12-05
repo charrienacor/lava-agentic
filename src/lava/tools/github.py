@@ -60,14 +60,19 @@ def _call(method: str, path: str, token: str, body: dict | None = None):
 
 
 def _slim(repo: dict) -> dict:
-    """The fields an answer actually cites; keeps results readable."""
+    """The fields an answer actually cites; keeps results readable.
+    License included: research asks live on it ('what license is
+    scikit-learn under?') — the API returns it as {spdx_id, name}."""
     if not isinstance(repo, dict):
         return {}
+    lic = repo.get("license") or {}
     return {
         "full_name": repo.get("full_name"),
         "url": repo.get("html_url"),
         "description": repo.get("description"),
+        "homepage": repo.get("homepage"),
         "language": repo.get("language"),
+        "license": lic.get("spdx_id") or lic.get("name"),
         "stars": repo.get("stargazers_count"),
         "forks": repo.get("forks_count"),
         "private": repo.get("private"),
@@ -156,8 +161,10 @@ def _run_github_repo(args: dict, ctx: ToolContext) -> ToolResult:
 
 def register(registry) -> None:
     registry.register(Tool(
-        "github_repo", "create, get, list, fork, delete repos via the "
-        "GitHub API", [
+        "github_repo", "read public repo metadata (license, language, "
+        "stars, description, homepage) with op=get — the research path "
+        "for 'which license, who maintains it' asks — and create, list, "
+        "fork, delete via the GitHub API", [
             Param("op", "string", True, "get", "get | list | create | fork | delete"),
             Param("repo", "string", False, None,
                   "owner/name (get, create, fork, delete)"),

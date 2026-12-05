@@ -21,22 +21,33 @@ Protocol notes (Gemini ``generateContent``):
   zero visible text). A caller asking for 2048 output tokens still gets
   4096 for exactly this reason;
 * a model that fails (network error, HTTP error, quota, safety block,
-  empty candidates) → the next model in the chain; a 5xx/429 gets ONE
-  retry first (transient by nature). If EVERY model fails the gateway
+  empty candidates) → the next model in the chain; a 5xx/429 and a
+  dropped connection get ONE retry first (transient by nature). An
+  empty or malformed candidate gets no IDENTICAL retry — temperature
+  0.02 would reproduce the garble — but when the request carried the
+  optional fields (json mode, the thinking cap) it gets ONE plain
+  retry with them dropped: they are the known triggers of the
+  MALFORMED_FUNCTION_CALL garble, and dropping them is a different
+  ask, not a repeat. If EVERY model fails the gateway
   raises ``LLMUnavailable`` and the agent falls back to its
   deterministic planner — a degraded-but-working answer beats a 500.
 
-Everything is stdlib: urllib builds and fires the request; no SDK
-dependency to pin, audit or break (the whole-app story).
+Everything is stdlib: http.client carries the request over ONE
+persistent connection per thread (no TLS handshake per call — on a
+small CPU that is seconds per turn); no SDK dependency to pin, audit
+or break (the whole-app story).
 """
 
 from __future__ import annotations
 
 import base64
+import http.client
+import io
 import json
+import threading
 import time
 import urllib.error
-import urllib.request
+from urllib.parse import urlsplit
 
 from lava.config import Config
 from lava.utils import get_logger
@@ -53,7 +64,7 @@ _RETRY_HTTP = {429, 500, 502, 503, 504}   # transient; ONE retry each (the
                                           # next model — and a full-chain
                                           # rescue pass before the turn dies
 _RETRY_MAX = 2                            # attempts per model (1 + 1 retry)
-_RETRY_BACKOFF_S = 1.5                    # 5xx / malformed: short
+_RETRY_BACKOFF_S = 1.5                    # 5xx / dropped connection: short
 _RATE_BACKOFF_S = 6.0                     # 429 and 503 are capacity/quota:
                                           # a 1.5s retry lands in the same
                                           # window and fails again — the
@@ -63,11 +74,79 @@ _RATE_CODES = frozenset({429, 503})
 _CHAIN_RESCUE_S = 8.0                     # every model failed on transient
                                           # errors: one whole-chain pass
                                           # after this sleep, then give up
+_MAX_RESPONSE_BYTES = 4 << 20       # response cap (bounded read); answers
+                                    # are tens of KB, not megabytes
+_CONN_LOCAL = threading.local()     # ONE persistent connection per thread,
+                                    # keyed by endpoint — see _request; a
+                                    # fresh TLS handshake per call is pure
+                                    # overhead, real seconds per turn on
+                                    # a small CPU
 
 
 class LLMUnavailable(RuntimeError):
     """Every model in the chain tried, none answered — the caller
     degrades gracefully."""
+
+
+def _request(url: str, body: bytes, headers: dict,
+             timeout: float) -> bytes:
+    """POST and return the response body, over ONE persistent
+    connection per thread (thread-local, keyed by endpoint — concurrent
+    callers never share a socket). urllib opened a fresh TLS handshake
+    per call; on a small CPU that is real seconds per turn of pure
+    overhead. The connection pools only after a CLEAN response (fully
+    read, keep-alive alive); a pooled socket that died between calls
+    gets ONE fresh-connection retry before the failure counts — the
+    request may not have arrived, and a retried generation is harmless.
+    4xx/5xx surface as ``urllib.error.HTTPError`` exactly as urllib
+    raised them, so ``_chain``'s per-status contract (the 400 plain
+    retry, 429/5xx one retry, the rest fall through) is untouched."""
+    parts = urlsplit(url)
+    scheme, host = parts.scheme, parts.hostname
+    port = parts.port or (443 if scheme == "https" else 80)
+    path = parts.path + (("?" + parts.query) if parts.query else "")
+    key = (scheme, host, port)
+    for _attempt in (1, 2):
+        conn = getattr(_CONN_LOCAL, "conn", None)
+        reused = conn is not None and \
+            getattr(_CONN_LOCAL, "key", None) == key
+        if not reused:
+            if conn is not None:            # a DIFFERENT endpoint (a
+                try:                        # test's next fake): drop it
+                    conn.close()
+                except OSError:
+                    pass
+            cls = (http.client.HTTPSConnection if scheme == "https"
+                   else http.client.HTTPConnection)
+            conn = cls(host, port, timeout=timeout)
+        try:
+            conn.request("POST", path, body=body, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read(_MAX_RESPONSE_BYTES) or b""
+        except (http.client.HTTPException, OSError):
+            _CONN_LOCAL.conn = None         # a stale pooled socket: the
+            try:                            # request may not have
+                conn.close()                # arrived — ONE fresh retry,
+            except OSError:                 # then the failure is real
+                pass                        # (OSError is _chain's
+            if reused:                      # "dropped connection" and
+                continue                    # its own retry contract
+            raise                           # takes over from here)
+        if resp.status >= 400 or resp.will_close or resp.chunked \
+                or resp.length:             # an error, a server-side
+            _CONN_LOCAL.conn = None         # close, or an unfinished
+            try:                            # body: no clean pooling
+                conn.close()
+            except OSError:
+                pass
+        else:                               # fully read keep-alive:
+            _CONN_LOCAL.conn = conn         # pooled for the next call
+            _CONN_LOCAL.key = key
+        if resp.status >= 400:
+            raise urllib.error.HTTPError(url, resp.status, resp.reason,
+                                         resp.headers, io.BytesIO(data))
+        return data
+    raise OSError("request loop fell through")
 
 
 class LLMGateway:
@@ -148,9 +227,13 @@ class LLMGateway:
                max_tokens: int, models: tuple[str, ...] | None = None,
                json_mode: bool = False) -> str:
         """The model chain around one request body: each model in turn,
-        transient errors (5xx, 429, a dropped connection, an empty or
-        malformed completion) retried before the next model, until one
-        answers. When EVERY model died on transient errors — the
+        transient errors (5xx, 429, a dropped connection) retried once
+        before the next model, until one answers. An empty or malformed
+        completion is never retried IDENTICALLY (temperature 0.02 would
+        reproduce it) — but a request that carried the optional fields
+        gets one PLAIN retry, them dropped (see the ValueError clause);
+        with nothing to drop the chain moves on at once. When EVERY
+        model died on transient errors — the
         observed chain-death: one model's malformed candidate, the rest
         rate-limited — ONE rescue pass walks the chain again after a
         quota window's sleep; a second would just be slow. ``models``
@@ -210,12 +293,41 @@ class LLMGateway:
                         log.warning("LLM %s failed (%s); trying fallback",
                                     model, exc)
                         break                   # next model
-                    except (OSError, ValueError) as exc:
-                        transient = True        # a dropped connection or
-                                                # a malformed/empty
-                                                # candidate is the model's
-                                                # bad second, not its
-                                                # verdict — retry it
+                    except ValueError as exc:
+                        # a malformed/empty candidate (finishReason
+                        # MALFORMED_FUNCTION_CALL, MAX_TOKENS, a block)
+                        # is the model's verdict on THIS request shape,
+                        # not necessarily on the model: temperature 0.02
+                        # makes the IDENTICAL retry reproduce the same
+                        # garble, but the optional fields —
+                        # responseMimeType, the thinking cap — are the
+                        # known triggers of a garbled function call, so
+                        # ONE plain retry (them dropped) is a different
+                        # ask, not a repeat. Nothing to drop → the chain
+                        # moves on at once. Either way it counts as
+                        # transient: a garble-then-rate-limit chain
+                        # death is what the rescue pass exists for.
+                        transient = True
+                        if model not in no_extras and \
+                                (json_mode or
+                                 getattr(self.config,
+                                         "llm_thinking_budget", None)
+                                 is not None):
+                            no_extras.add(model)
+                            log.warning("LLM %s failed (%s); retrying "
+                                        "without the optional fields",
+                                        model, exc)
+                            continue
+                        errors.append(f"{model}: {exc}")
+                        log.warning("LLM %s failed (%s); trying fallback",
+                                    model, exc)
+                        break                   # next model
+                    except OSError as exc:
+                        transient = True        # a dropped connection is
+                                                # the model's bad second,
+                                                # not its verdict — the
+                                                # request may simply not
+                                                # have arrived; one retry
                         if attempt < _RETRY_MAX:
                             log.warning("LLM %s failed (%s); retrying",
                                         model, exc)
@@ -259,13 +371,12 @@ class LLMGateway:
         }
         if system:
             body["systemInstruction"] = {"parts": [{"text": system}]}
-        req = urllib.request.Request(
-            url, data=json.dumps(body).encode("utf-8"), method="POST",
-            headers={"Content-Type": "application/json",
-                     "x-goog-api-key": self.config.llm_api_key})
         t0 = time.monotonic()
-        with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:
-            payload = json.loads(resp.read(4 << 20) or b"{}")
+        data = _request(url, json.dumps(body).encode("utf-8"),
+                        {"Content-Type": "application/json",
+                         "x-goog-api-key": self.config.llm_api_key},
+                        _TIMEOUT_S)
+        payload = json.loads(data or b"{}")
         text = self._extract(payload)
         log.debug("LLM %s answered in %.1fs (%d chars)", model,
                   time.monotonic() - t0, len(text))

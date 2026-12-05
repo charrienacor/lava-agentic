@@ -1,6 +1,6 @@
 """lava.tools — the agent's toolkit.
 
-Six groups, twenty-one tools, one registry:
+Eight groups, twenty-seven tools, one registry:
 
     file       read_file, write_file, edit_file, grep, search_document,
                send_file, view_image
@@ -8,6 +8,8 @@ Six groups, twenty-one tools, one registry:
     web        search, fetch_content
     documents  local_search, index_documents
     github     github_repo
+    sheets     sheet_info, sheet_read, sheet_csv
+    office     write_xlsx, write_docx, write_pptx
     memory     context_status, note_write, note_read, result_read,
                result_grep
 
@@ -25,7 +27,7 @@ from __future__ import annotations
 
 from lava.tools.registry import (Param, ResultStore, Tool,
                                  ToolContext, ToolRegistry, ToolResult)
-from lava.tools import files, github, indexer, memory, shell, web
+from lava.tools import files, github, indexer, memory, office, sheets, shell, web
 
 
 def build_registry(config=None) -> ToolRegistry:
@@ -35,7 +37,8 @@ def build_registry(config=None) -> ToolRegistry:
     its ``mcp_servers`` spawn stdio MCP servers whose tools join this
     registry at boot (see lava.tools.mcp.attach)."""
     registry = ToolRegistry()
-    for module in (files, shell, web, indexer, github, memory):
+    for module in (files, shell, web, indexer, github, sheets, office,
+                   memory):
         module.register(registry)
     if config is not None and getattr(config, "mcp_servers", None):
         from lava.tools import mcp
@@ -44,5 +47,5 @@ def build_registry(config=None) -> ToolRegistry:
 
 
 __all__ = ["build_registry", "files", "shell", "web", "indexer", "github",
-           "memory", "mcp", "Tool", "ToolResult", "ToolContext",
-           "ToolRegistry", "ResultStore", "Param"]
+           "sheets", "office", "memory", "mcp", "Tool", "ToolResult",
+           "ToolContext", "ToolRegistry", "ResultStore", "Param"]

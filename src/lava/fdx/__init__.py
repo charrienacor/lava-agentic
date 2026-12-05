@@ -240,9 +240,8 @@ def load_fdx_config(path: Path | None = None) -> FDXConfig:
     models = ([m.strip() for m in models_env.split(",") if m.strip()]
               if models_env else
               [str(m) for m in (llm.get("models") or
-                                ["gemini-3.5-flash-lite",
-                                 "gemini-4-hydrogen",
-                                 "gemini-3.8-flash"])])
+                                ["gemini-4-hydrogen",
+                                 "gemini-3.5-flash-lite"])])
 
     # ---- tts ------------------------------------------------------------
     voice_dir = _env("LAVA_FDX_TTS_VOICE_DIR", tts.get("voice_dir")

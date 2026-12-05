@@ -21,16 +21,13 @@ llm:
   # must never take a whole turn down; see lava/llm.py). The whole
   # chain overrides from the environment with LAVA_LLM_MODELS="a, b, c".
   models:
-    - gemini-3.5-flash-lite     # fastest + cheapest: the everyday turns
-    - gemini-4-hydrogen         # stronger, agentic: takes over on failure
-    - gemini-3.8-flash          # the stable last resort (2.5-pro's heir)
-    - gemini-3.6-flash          # capacity alternates: the free tier 503s
-    - gemini-3.7-flash          # come in waves — a wider chain means one
-                                # model of the five is usually answering
+    - gemini-4-hydrogen         # stronger, agentic: the primary model
+    - gemini-3.5-flash-lite     # fastest + cheapest: takes over on
+                                # failure
   # The VISION chain — what view_image asks about an image (same chain
   # mechanics, models that take images inline). Left EMPTY here on
-  # purpose: vision rides the llm.models chain above (all three of
-  # those models take images), so the chain is written ONCE — a model
+  # purpose: vision rides the llm.models chain above (both of those
+  # models take images), so the chain is written ONCE — a model
   # swapped in llm.models is swapped for vision too, with no second
   # copy of the list to keep in step. Set an explicit vlm_models list
   # here ONLY for a host whose vision options differ from its text

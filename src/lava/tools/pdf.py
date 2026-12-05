@@ -52,6 +52,125 @@ _ESCAPES = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b",
             b"f": b"\f", b"(": b"(", b")": b")", b"\\": b"\\"}
 
 
+# --------------------------------------------------------------------------- #
+# the named simple-font encodings (PDF 32000-1 Tables D.1, D.2, B.2)          #
+# --------------------------------------------------------------------------- #
+#
+# A simple font that carries /Encoding /WinAnsiEncoding (the base-14
+# default ReportLab writes for text beyond pure ASCII) ships NO
+# /ToUnicode map: the byte 0x96 IS the en dash by the encoding's own
+# table, and reading those bytes as latin-1 left U+0096 control
+# characters in the text. The tables below cover the high half of each
+# named encoding; the low half is ASCII everywhere.
+
+def _table(cp1252_high: bool = False, mac_roman: bool = False,
+           standard: bool = False, pdfdoc: bool = False) -> dict[int, str]:
+    out = {i: chr(i) for i in range(0x20, 0x7F)}
+    if cp1252_high:
+        for i in range(0x80, 0x100):
+            try:   # the codec is the authority — a hand-typed C1 table
+                out[i] = bytes([i]).decode("cp1252")   # here was once
+            except UnicodeDecodeError:                  # off by four (the
+                pass                                    # undefined slots)
+        out[0x7F] = "\u2022"   # ReportLab's bullet-in-the-unused-slot
+    if mac_roman:
+        for i in range(0x80, 0x100):
+            try:
+                out[i] = bytes([i]).decode("mac-roman")
+            except UnicodeDecodeError:
+                pass
+        out[0x7F] = ""
+    if standard:
+        # StandardEncoding's high half (PDF 32000-1 Table D.2)
+        _STD_HIGH = {
+            0xA1: "\u00a1", 0xA2: "\u00a2", 0xA3: "\u00a3", 0xA4: "\u00a4",
+            0xA5: "\u00a5", 0xA6: "\u00a6", 0xA7: "\u00a7", 0xA8: "\u00b4",
+            0xA9: "\u00a9", 0xAA: "\u00aa", 0xAB: "\u00ab", 0xAC: "\u00ac",
+            0xAD: "\u00ad", 0xAE: "\u00ae", 0xAF: "\u00af", 0xB0: "\u00b0",
+            0xB1: "\u00b1", 0xB2: "\u00b2", 0xB3: "\u00b3", 0xB4: "\u00b4",
+            0xB5: "\u00b5", 0xB6: "\u00b6", 0xB7: "\u00b7", 0xB8: "\u00b8",
+            0xB9: "\u00b9", 0xBA: "\u00ba", 0xBB: "\u00bb", 0xBC: "\u00bc",
+            0xBD: "\u00bd", 0xBE: "\u00be", 0xBF: "\u00bf", 0xC1: "\u00c1",
+            0xC2: "\u00c2", 0xC3: "\u00c3", 0xC4: "\u00c4", 0xC5: "\u00c5",
+            0xC6: "\u00c6", 0xC7: "\u00c7", 0xC8: "\u00c8", 0xC9: "\u00c9",
+            0xCA: "\u00ca", 0xCB: "\u00cb", 0xCC: "\u00cc", 0xCD: "\u00cd",
+            0xCE: "\u00ce", 0xCF: "\u00cf", 0xD0: "\u00d0", 0xD1: "\u00d1",
+            0xD2: "\u00d2", 0xD3: "\u00d3", 0xD4: "\u00d4", 0xD5: "\u00d5",
+            0xD6: "\u00d6", 0xD8: "\u00d8", 0xD9: "\u00d9", 0xDA: "\u00da",
+            0xDB: "\u00db", 0xDC: "\u00dc", 0xDD: "\u00dd", 0xDE: "\u00de",
+            0xDF: "\u00df", 0xE0: "\u00e0", 0xE1: "\u00e1", 0xE2: "\u00e2",
+            0xE3: "\u00e3", 0xE4: "\u00e4", 0xE5: "\u00e5", 0xE6: "\u00e6",
+            0xE7: "\u00e7", 0xE8: "\u00e8", 0xE9: "\u00e9", 0xEA: "\u00ea",
+            0xEB: "\u00eb", 0xEC: "\u00ec", 0xED: "\u00ed", 0xEE: "\u00ee",
+            0xEF: "\u00ef", 0xF1: "\u00f1", 0xF2: "\u00f2", 0xF3: "\u00f3",
+            0xF4: "\u00f4", 0xF5: "\u00f5", 0xF6: "\u00f6", 0xF7: "\u00f7",
+            0xF8: "\u00f8", 0xF9: "\u00f9", 0xFA: "\u00fa", 0xFB: "\u00fb",
+            0xFC: "\u00fc", 0xFD: "\u00fd", 0xFE: "\u00fe"}
+        out.update(_STD_HIGH)
+        out[0x7F] = ""
+    if pdfdoc:
+        # PDFDocEncoding (PDF 32000-1 Table D.1): like latin-1 with a
+        # different C1 block, plus a handful of high assignments
+        for i in range(0xA0, 0x100):
+            out[i] = chr(i)
+        _PDFDOC_C1 = {0x18: "\u02d8", 0x19: "\u02c7", 0x1A: "\u02c6",
+                      0x1B: "\u02d9", 0x1C: "\u02dd", 0x1D: "\u02db",
+                      0x1E: "\u02da", 0x1F: "\u02dc", 0x80: "\u2022",
+                      0x82: "\u201a", 0x83: "\u0192", 0x84: "\u201e",
+                      0x85: "\u2026", 0x86: "\u2020", 0x87: "\u2021",
+                      0x89: "\u2030", 0x8A: "\u0160", 0x8B: "\u2039",
+                      0x8C: "\u0152", 0x8D: "\u017d", 0x8E: "\u00ad",
+                      0x91: "\u2018", 0x92: "\u2019", 0x93: "\u201c",
+                      0x94: "\u201d", 0x95: "\u2022", 0x96: "\u2013",
+                      0x97: "\u2014", 0x99: "\u2122", 0x9A: "\u0161",
+                      0x9B: "\u203a", 0x9C: "\u0153", 0x9D: "\u017e",
+                      0x9E: "\u0178", 0xA0: "\u20ac", 0xFD: "\u00ba",
+                      0xFE: "\u00aa", 0xFF: ""}
+        out.update(_PDFDOC_C1)
+    return out
+
+
+_ENCODING_TABLES: dict[bytes, dict[int, str]] = {
+    # keys are slash-less names (parse_value strips the "/" from PDF
+    # names — see its docstring); both spellings accepted anyway
+    b"WinAnsiEncoding": _table(cp1252_high=True),
+    b"MacRomanEncoding": _table(mac_roman=True),
+    b"StandardEncoding": _table(standard=True),
+    b"PDFDocEncoding": _table(pdfdoc=True),
+    b"/WinAnsiEncoding": _table(cp1252_high=True),
+    b"/MacRomanEncoding": _table(mac_roman=True),
+    b"/StandardEncoding": _table(standard=True),
+    b"/PDFDocEncoding": _table(pdfdoc=True),
+}
+
+# the /Differences glyph names an answer actually meets (the AGL
+# names for punctuation, dashes, quotes and the diacritics of the
+# corpora this reader targets — enough to repair a Difference that
+# remaps the en dash or the eñe without shipping the whole AGL)
+_GLYPH_NAME_UNI: dict[str, str] = {
+    "bullet": "\u2022", "endash": "\u2013", "emdash": "\u2014",
+    "ellipsis": "\u2026", "dagger": "\u2020", "daggerdbl": "\u2021",
+    "quoteleft": "\u2018", "quoteright": "\u2019", "quotedblleft": "\u201c",
+    "quotedblright": "\u201d", "quotesingle": "'", "quotedbl": '"',
+    "hyphen": "-", "minus": "\u2212", "periodcentered": "\u00b7",
+    "space": " ", "nbspace": "\u00a0", "Euro": "\u20ac",
+    "ntilde": "\u00f1", "Ntilde": "\u00d1", "eacute": "\u00e9",
+    "Eacute": "\u00c9", "ampersand": "&", "numbersign": "#",
+    "percent": "%", "asciicircum": "^", "asciitilde": "~",
+    "guillemotleft": "\u00ab", "guillemotright": "\u00bb",
+    "guilsinglleft": "\u2039", "guilsinglright": "\u203a",
+    "mu": "\u00b5", "dotlessi": "\u0131", "trademark": "\u2122",
+    "copyright": "\u00a9", "registered": "\u00ae", "degree": "\u00b0",
+    "plusminus": "\u00b1", "divide": "\u00f7", "multiply": "\u00d7",
+    "afii61352": "\u2116", "parenleft": "(", "parenright": ")",
+    "florin": "\u0192", "fraction": "\u2044", "fl": "\ufb02",
+    "fi": "\ufb01", "Lslash": "\u0141", "lslash": "\u0142",
+    "OE": "\u0152", "oe": "\u0153", "Scaron": "\u0160", "scaron": "\u0161",
+    "Zcaron": "\u017d", "zcaron": "\u017e", "Ydieresis": "\u0178",
+    "euro": "\u20ac", "perthousand": "\u2030",
+}
+
+
 def _skip_ws(buf: bytes, pos: int) -> int:
     while pos < len(buf) and buf[pos:pos + 1] in (b" ", b"\t", b"\r", b"\n",
                                                   b"\f", b"\x00"):
@@ -76,12 +195,20 @@ def _parse_string(buf: bytes, pos: int) -> tuple[bytes, int]:
                 out += _ESCAPES[nxt]
                 pos += 2
                 continue
-            if nxt and nxt.isdigit():
+            if nxt and nxt in b"01234567":
+                # up to THREE octal digits total (PDF 32000-1 §7.3.4.2);
+                # the loop must leave pos one PAST the last digit it took
+                # — stopping ON it leaked that digit into the string
+                # ("\\226" decoded to \\x96 + a stray "6", so
+                # "2027–2028" read as "2027\\x9662028")
                 oct_digits = b""
-                while len(oct_digits) < 3 and buf[pos + 1:pos + 2].isdigit():
+                while len(oct_digits) < 3 and \
+                        buf[pos + 1:pos + 2] in (b"0", b"1", b"2", b"3",
+                                                b"4", b"5", b"6", b"7"):
                     oct_digits += buf[pos + 1:pos + 2]
                     pos += 1
                 out.append(int(oct_digits, 8) & 0xFF)
+                pos += 1              # past the last octal digit
                 continue
             pos += 2          # unknown escape: skip both bytes
             continue
@@ -533,7 +660,8 @@ def _tt_math_variants(data: bytes, tables: dict) -> dict[int, int]:
 
 
 class _Font:
-    """Bytes -> text via /ToUnicode, /Differences, or latin-1."""
+    """Bytes -> text via /ToUnicode, /Encoding (named or /Differences
+    over a /BaseEncoding), or latin-1."""
 
     def __init__(self, font_dict: dict, objects: _Objects) -> None:
         self.cmap: dict[int, str] = {}
@@ -551,10 +679,36 @@ class _Font:
         if self.two_byte:
             self._embedded_glyphs(font_dict, objects)
         if not self.cmap:
-            self._differences(font_dict, objects)
+            self._encoding(font_dict, objects)
         if not self.cmap:
             for i in range(0x20, 0x100):     # latin-1 baseline
                 self.cmap.setdefault(i, chr(i))
+
+    # -- named encodings (the base-14 story) ------------------------ #
+    #
+    # A simple font with /Encoding /WinAnsiEncoding (ReportLab's
+    # default for text outside pure ASCII) has NO /ToUnicode map: the
+    # byte 0x96 IS the en dash by the encoding's own table. Decoding
+    # those bytes as latin-1 left U+0096 control characters in the
+    # text — and ReportLab additionally maps the bullet to the
+    # otherwise-unused 0x7F slot, which every real reader honors.
+
+    def _encoding(self, font_dict: dict, objects: _Objects) -> None:
+        enc = objects.resolve(font_dict.get(b"/Encoding"))
+        if isinstance(enc, bytes):
+            base = _ENCODING_TABLES.get(enc)
+            if base:
+                self.cmap.update(base)
+            return
+        if isinstance(enc, dict):
+            # an encoding DICT: /Differences applied over /BaseEncoding
+            # (the spec's default for a nonsymbolic font is Standard)
+            base_name = objects.resolve(enc.get(b"/BaseEncoding"))
+            base = _ENCODING_TABLES.get(base_name) \
+                if isinstance(base_name, bytes) else None
+            if base:
+                self.cmap.update(base)
+            self._differences(font_dict, objects)
 
     def _tounicode(self, font_dict: dict, objects: _Objects) -> None:
         entry = objects.entry(font_dict.get(b"/ToUnicode"))
@@ -709,7 +863,9 @@ class _Font:
             if isinstance(item, (int, float)):
                 code = int(item)
             elif isinstance(item, bytes):
-                self.cmap[code] = item.decode("latin-1", "replace")
+                name = item.decode("latin-1", "replace")
+                mapped = _GLYPH_NAME_UNI.get(name)
+                self.cmap[code] = mapped if mapped else name[:1]
                 code += 1
 
     def decode(self, raw: bytes) -> str:

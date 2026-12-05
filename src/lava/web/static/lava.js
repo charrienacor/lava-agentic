@@ -1892,6 +1892,13 @@
               ? window.LavaSpeech.speakable(raw, markupRules)
               : raw.replace(/\s*\[\d+\]/g, "").trim();
             if (spoken) {
+              /* an earlier reading may still be mid-playout (a previous
+                 answer's tail, an in-flight read when this turn was
+                 sent): its already-sent frames sit in the client's
+                 queue, and the answer would queue BEHIND them. Cut the
+                 tail NOW (server gen-bump + local queue reset) so the
+                 answer's first frame is the next thing heard. */
+              window.FDX.speakStop();
               setSpeaking(true);          // the reading owns the Send button
               piperTimer = setTimeout(() => {
                 piperTimer = null;
@@ -1924,7 +1931,8 @@
       case "agent_progress":
         /* the agentic loop thinking out loud, one line at a time:
            what it's doing NOW, in its own words. Renders only in this
-           chat's turns */
+           chat's turns — VISUALLY ONLY: the thinking is never spoken
+           aloud, the voice line stays silent until the answer. */
         if (ev.chat_id && ev.chat_id !== activeSession().id) break;
         setProgressLine(ev.text || "");
         break;

@@ -175,19 +175,60 @@ class GatewayChatTest(unittest.TestCase):
         with self.assertRaises(LLMUnavailable):
             gw.chat([{"role": "user", "text": "hi"}])
 
-    def test_malformed_completion_retries_the_same_model(self):
-        # the observed chain-death: a malformed/empty candidate is the
-        # model's bad second, not its verdict — ONE same-model retry
-        # before the fallback (primary empty x2, fallback answers = 3
-        # requests; without the retry it would be 2)
+    def test_malformed_completion_skips_the_retry(self):
+        # a malformed/empty candidate is the model's VERDICT on the
+        # prompt, not a hiccup: temperature 0.02 would reproduce the
+        # identical garble, so the chain falls to the next model AT ONCE
+        # (primary empty once, fallback answers = 2 requests; a retry
+        # would make it 3 and only burn latency)
         self.fake.reply("")                        # primary: empty
-        self.fake.reply("")                        # primary retry: empty
         self.fake.reply("fallback answer")         # fallback: answers
         gw = LLMGateway(config_for(self.fake))
         out = gw.chat([{"role": "user", "text": "hi"}])
         self.assertEqual(out, "fallback answer")
         self.assertEqual(gw.last_model, "fake-fallback")
+        self.assertEqual(len(self.fake.requests), 2)
+
+    def test_malformed_completion_gets_one_plain_retry(self):
+        # a garbled candidate on a request that CARRIED the optional
+        # fields (json mode, the thinking cap) gets ONE perturbed retry
+        # with them dropped — a different ask, not the identical repeat
+        # temperature 0.02 would reproduce
+        self.fake.reply("")                        # primary: garbled
+        self.fake.reply("recovered")               # primary plain: answers
+        cfg = config_for(self.fake)
+        cfg.llm_thinking_budget = 512
+        gw = LLMGateway(cfg)
+        out = gw.chat([{"role": "user", "text": "hi"}], json_mode=True)
+        self.assertEqual(out, "recovered")
+        self.assertEqual(gw.last_model, "fake-primary")
+        self.assertEqual(len(self.fake.requests), 2)
+        plain = self.fake.requests[-1]["generationConfig"]
+        self.assertNotIn("responseMimeType", plain)
+        self.assertNotIn("thinkingConfig", plain)
+
+    def test_malformed_plain_retry_still_bad_falls_back(self):
+        # the plain retry is ONE attempt, not a second chain: primary
+        # garbles twice (the second plain), the fallback answers — and
+        # the perturbation is PER MODEL, so the fallback's own first
+        # request carries the optional fields again
+        self.fake.reply("")                        # primary: garbled
+        self.fake.reply("")                        # primary plain: garbled
+        self.fake.reply("fallback answer")         # fallback: answers
+        cfg = config_for(self.fake)
+        cfg.llm_thinking_budget = 512
+        gw = LLMGateway(cfg)
+        out = gw.chat([{"role": "user", "text": "hi"}], json_mode=True)
+        self.assertEqual(out, "fallback answer")
+        self.assertEqual(gw.last_model, "fake-fallback")
         self.assertEqual(len(self.fake.requests), 3)
+        second = self.fake.requests[1]["generationConfig"]
+        self.assertNotIn("responseMimeType", second)
+        self.assertNotIn("thinkingConfig", second)
+        third = self.fake.requests[2]["generationConfig"]
+        self.assertEqual(third.get("responseMimeType"), "application/json")
+        self.assertEqual(third.get("thinkingConfig"),
+                         {"thinkingBudget": 512})
 
     def test_429_gets_the_rate_backoff_then_falls_back(self):
         # 429 is a per-minute quota: each model gets its one retry (at

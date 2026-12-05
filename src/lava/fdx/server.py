@@ -57,6 +57,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -70,6 +71,38 @@ log = logging.getLogger("lava.fdx")
 # The pipecat imports are lazy: the core stays stdlib-only (pyproject
 # declares no dependencies) and the error names the fix instead of an
 # import-time crash — the same degrade-honestly rule as the rest of lava.
+
+# How far the playout may run ahead of real time: the client's frame
+# queue schedules ahead unconditionally, so this IS its stutter margin —
+# deep enough to ride out a Wi-Fi hiccup on a small board, shallow
+# enough that a barge-in stops the voice within the user's patience.
+_SPEAK_AHEAD_S = 4.0
+
+_SENTENCE_RE = re.compile(r"[^.!?]+[.!?]+[\"')\]]*|[^.!?]+$")
+
+
+def _split_sentences(text: str) -> list[str]:
+    """One speak's text as sentence chunks: Piper renders per SENTENCE,
+    so the first audio frames leave after ~one sentence's synthesis —
+    not after the WHOLE answer's (a long report previously synthesized
+    in full before its first frame: seconds of dead air, the single
+    worst voice-UX sin). A terminator counts only when the original
+    text follows it with whitespace or ends there — a DECIMAL POINT
+    ("PHP 4,002,579.84") never ends a sentence, and this agent speaks
+    prices. A text with no sentence punctuation is one chunk."""
+    out: list[str] = []
+    pos = 0
+    for m in _SENTENCE_RE.finditer(text or ""):
+        rest = (text or "")[m.end():]
+        if rest and rest[0].isdigit():
+            continue                        # "579.84" — a decimal, not
+        out.append((text or "")[pos:m.end()].strip())   # a sentence end
+        pos = m.end()
+    if pos < len(text or ""):
+        tail = (text or "")[pos:].strip()
+        if tail:
+            out.append(tail)
+    return out or [text or ""]
 
 SYSTEM_PROMPT = (
     "You are Lava, a voice assistant in a full-duplex conversation. "
@@ -439,28 +472,60 @@ class FDXServer:
                 length_scale=self.cfg.tts_length_scale,
                 noise_scale=self.cfg.tts_noise_scale,
                 noise_w_scale=self.cfg.tts_noise_w_scale)
+            loop = asyncio.get_running_loop()
+            t0 = time.monotonic()
+            spoken_s = 0.0                          # audio handed over
+            sentences = _split_sentences(text)
+            idx = 0
 
-            def render() -> tuple[list[Any], int]:
-                chunks = list(self._piper.synthesize(text, syn_config=synth))
+            def render(sentence: str) -> tuple[bytes, int]:
+                chunks = list(self._piper.synthesize(sentence,
+                                                     syn_config=synth))
                 native = chunks[0].sample_rate if chunks else rate
-                return chunks, native
+                raw = b"".join(c.audio_int16_bytes for c in chunks)
+                return raw, native
 
-            chunks, native = await asyncio.get_running_loop().run_in_executor(
-                None, render)
-            raw = b"".join(c.audio_int16_bytes for c in chunks)
-            pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float64)
-            if native != rate:
-                x = np.arange(len(pcm)) * rate / native
-                pcm = np.interp(np.arange(int(len(pcm) * rate / native)),
-                                x, pcm)
-            pcm = pcm.astype(np.int16)
-            frame = rate // 50                      # 20 ms of samples
-            for i in range(0, len(pcm) - frame + 1, frame):
+            def start_next() -> asyncio.Task | None:
+                """Render the next sentence in the executor — while the
+                CURRENT one streams, so the Pi's ~2-3s per-sentence
+                synthesis hides inside the previous sentence's playout
+                instead of pausing the voice between sentences."""
+                nonlocal idx
+                if idx >= len(sentences):
+                    return None
+                task = loop.run_in_executor(None, render, sentences[idx])
+                idx += 1
+                return task
+
+            render_task = start_next()
+            while render_task is not None:
                 if gen != self._speak_gen or self._client_ws is None:
-                    return                          # stopped: die mid-word
-                await self._client_ws.send(pcm[i:i + frame].tobytes())
-                if i and i % (frame * 45) == 0:     # ~0.9s bursts
-                    await asyncio.sleep(0.85)
+                    return                          # superseded/stopped
+                raw, native = await render_task
+                render_task = start_next()          # prefetch, then stream
+                pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float64)
+                if native != rate:
+                    x = np.arange(len(pcm)) * rate / native
+                    pcm = np.interp(np.arange(int(len(pcm) * rate / native)),
+                                    x, pcm)
+                pcm = pcm.astype(np.int16)
+                frame = rate // 50                  # 20 ms of samples
+                for i in range(0, len(pcm) - frame + 1, frame):
+                    if gen != self._speak_gen or self._client_ws is None:
+                        return                      # stopped: die mid-word
+                    await self._client_ws.send(pcm[i:i + frame].tobytes())
+                    spoken_s += frame / rate
+                    if i and i % (frame * 45) == 0:
+                        # pace against REAL time: at most ~4s ahead of
+                        # the listener (the old fixed 0.9s-burst/0.85s-
+                        # sleep cycle kept the client's jitter buffer
+                        # under a second — every network hiccup was
+                        # audible). A newer speak or a Stop ends this
+                        # stream at the very next frame.
+                        ahead = spoken_s - (time.monotonic() - t0)
+                        if ahead > _SPEAK_AHEAD_S:
+                            await asyncio.sleep(min(ahead - _SPEAK_AHEAD_S,
+                                                    1.0))
         except Exception as exc:                    # pragma: no cover
             log.warning("piper speak failed: %s", exc)
         finally:

@@ -47,9 +47,8 @@ POLICY = ("The lease is signed by Dana and expires in March 2027. "
 # the failures from a real outage: every model and its reason — what
 # the turn must quote verbatim, because the gateway chain said it
 CHAIN_DOWN = LLMUnavailable(
-    "gemini-3.5-flash-lite: Remote end closed connection without "
-    "response; gemini-4-hydrogen: HTTP 503; gemini-3.8-flash: "
-    "The read operation timed out")
+    "gemini-4-hydrogen: Remote end closed connection without "
+    "response; gemini-3.5-flash-lite: HTTP 503")
 
 UNCOVERED = "what is the capital of France"    # not in POLICY
 COVERED = "who signed the lease"               # in POLICY

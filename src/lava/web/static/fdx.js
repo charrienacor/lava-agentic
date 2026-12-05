@@ -159,6 +159,16 @@
     async start(url) {
       if (on) return true;
       if (!url) { report("fdx: no server URL"); return false; }
+      /* getUserMedia exists only in a SECURE context (https, or
+       * http://localhost): on plain http://<lan-ip> Chrome leaves
+       * navigator.mediaDevices undefined — fail here with the actual
+       * instruction instead of a TypeError from the undefined read */
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        report("fdx: the mic needs a secure context — open via http://localhost" +
+               " (ssh -N -L 8000:127.0.0.1:8000 -L 8755:127.0.0.1:8755 <pi>)" +
+               " or serve https; Chrome hides it on http://<ip>");
+        return false;
+      }
 
       ttsWanted = true;    // a mic session implies the voice link too
       ttsUrl = url;

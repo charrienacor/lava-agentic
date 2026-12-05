@@ -90,11 +90,14 @@ class TestFDXConfig(unittest.IsolatedAsyncioTestCase if False else unittest.Test
                 cfg = load_fdx_config()
                 self.assertEqual(cfg.stt_model, "whisper-large-v3-turbo")
                 self.assertEqual(cfg.llm_models,
-                                 ("gemini-3.5-flash-lite",
-                                  "gemini-4-hydrogen",
-                                  "gemini-3.8-flash"))
+                                 ("gemini-4-hydrogen",
+                                  "gemini-3.5-flash-lite"))
                 self.assertEqual(cfg.voice, "en_US-hfc_female-medium")
-                self.assertEqual(cfg.endpointing, "smart")
+                # Pi-4 A/B: silence endpointing shipped over "smart" —
+                # Smart Turn v3's ~1.5 s CPU per scoring was too dear on
+                # the board; the silence ceiling + floor gates carry
+                # turn-taking instead
+                self.assertEqual(cfg.endpointing, "silence")
                 self.assertEqual(cfg.smart_turn_threshold, 0.5)
                 self.assertEqual(cfg.vad_stop_ms, 200)   # the benchmark window
                 self.assertIsNone(cfg.stt_ttfs_p99)      # library default holds
@@ -334,6 +337,41 @@ class TestFloorPolicy(unittest.TestCase):
         self.assertIn("p999", snap)
         self.assertEqual(snap["interrupts"], 2)
         self.assertEqual(snap["interrupt_p50_ms"], 90.0)
+
+
+class TestSpeakSentences(unittest.TestCase):
+    """The speak streamer's chunker: Piper renders per SENTENCE so the
+    first audio frames leave after ~one sentence's synthesis — not
+    after the WHOLE answer's (the old path synthesized everything
+    first: seconds of dead air before the voice started). Pure stdlib;
+    no pipecat needed."""
+
+    def test_sentences_split_on_terminal_punctuation(self) -> None:
+        from lava.fdx.server import _split_sentences
+        self.assertEqual(_split_sentences("One line here. Two lines here! "
+                                          "Three?"),
+                         ["One line here.", "Two lines here!", "Three?"])
+
+    def test_no_punctuation_is_one_chunk(self) -> None:
+        from lava.fdx.server import _split_sentences
+        self.assertEqual(_split_sentences("just a fragment"),
+                         ["just a fragment"])
+        self.assertEqual(_split_sentences(""), [""])
+
+    def test_chunking_preserves_every_word(self) -> None:
+        # a spoken answer's content survives the split — and a price's
+        # DECIMAL POINT is not a sentence boundary ("4,002,579.84" must
+        # arrive as one spoken chunk, not "4,002,579." + "84.")
+        from lava.fdx.server import _split_sentences
+        text = ("The corrected revenue is PHP 4,002,579.84. The Top-20 "
+                "table repeated tied SKUs! Why? A mean stood in for a "
+                "per-row sum.")
+        parts = _split_sentences(text)
+        self.assertEqual(parts[0],
+                         "The corrected revenue is PHP 4,002,579.84.")
+        self.assertEqual(len(parts), 4)
+        self.assertEqual(" ".join(parts),
+                         " ".join(text.split()))
 
 
 if __name__ == "__main__":

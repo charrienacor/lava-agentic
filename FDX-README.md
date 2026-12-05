@@ -14,7 +14,7 @@ APIs plus one local voice. Every model, port and threshold is
 | --- | --- | --- |
 | ASR | Whisper Large v3 Turbo via Groq | `stt.model`, `GROQ_API_KEY` |
 | Noise | RNNoise RNN on the inbound mic (a "sensitive" mic hears keyboards, fans and playout as speech) | `audio.noise_filter`, `audio.vad_confidence` |
-| LLM | Gemini chain: 3.5-flash-lite → 4-hydrogen → 3.8-flash | `llm.models` |
+| LLM | Gemini chain: 4-hydrogen → 3.5-flash-lite | `llm.models` |
 | TTS | Piper, local voice `en_US-hfc_female-medium` | `tts.voice_dir` + `tts.voice` (`models/piper/`) |
 | Endpointing | Smart Turn v3, local ONNX in-process (ships inside pipecat) | `turn.*` |
 | Transport | One WebSocket, binary PCM + JSON events | `server.host/port` |
